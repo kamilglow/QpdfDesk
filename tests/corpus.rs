@@ -15,7 +15,8 @@ fn every_item_behaves_as_documented() {
             args.push("--show-npages");
             qpdf(&exe, &args, &get(item))
         };
-        for item in [Item::Base, Item::Attachments, Item::DashName, Item::AtName, Item::UnicodeName] {
+        let clean = [Item::Base, Item::Attachments, Item::DashName, Item::AtName, Item::UnicodeName, Item::ReaderExtensions, Item::BareField, Item::BareValue];
+        for item in clean {
             let (code, out, err) = npages(item, &[]);
             assert_eq!((code, out.trim()), (0, "3"), "{item:?} with {exe:?}: {err}");
             let (code, _, err) = qpdf(&exe, &["--check"], &get(item));
@@ -47,6 +48,16 @@ fn every_item_behaves_as_documented() {
         assert_eq!(npages(Item::EncryptedRc4, &[&user]).1.trim(), "3");
         let (_, out, _) = qpdf(&exe, &["--show-encryption"], &get(Item::EncryptedOwnerOnly));
         assert!(out.contains("print low resolution: not allowed"), "{out}");
+
+        // Locked without encryption; a field with no look.
+        let (_, out, _) = qpdf(&exe, &["--show-encryption"], &get(Item::ReaderExtensions));
+        assert_eq!(out.trim(), "File is not encrypted");
+        let json = |item| qpdf(&exe, &["--json=2", "--json-key=acroform", "--json-key=qpdf"], &get(item)).1;
+        let (locked, bare) = (json(Item::ReaderExtensions), json(Item::BareField));
+        assert!(locked.contains("\"/Perms\"") && locked.contains("\"/SigFlags\": 2"), "{locked}");
+        assert!(bare.contains("\"needappearances\": false") && !bare.contains("\"/AP\""), "{bare}");
+        let valued = json(Item::BareValue);
+        assert!(valued.contains("\"needappearances\": false") && !valued.contains("\"/AP\"") && valued.contains("\"u:hello\""), "{valued}");
     }
 }
 

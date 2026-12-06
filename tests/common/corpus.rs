@@ -63,6 +63,14 @@ pub enum Item {
     /// [`Item::Photo`] with a 100×100 image: narrower and lower than QPDF's
     /// smallest image to re-encode (128×128), and of fewer pixels (16 384).
     SmallPhoto,
+    /// [`Item::Base`], not encrypted, locked the Adobe Reader Extensions way:
+    /// `/Perms /UR3` in the catalog and `/SigFlags 2` in the form.
+    ReaderExtensions,
+    /// [`Item::Base`] whose field is empty and has no look (no `/AP`, no
+    /// `/NeedAppearances`): flattening leaves it on the page (measured).
+    BareField,
+    /// [`Item::BareField`] with a value: nothing tells how it looks.
+    BareValue,
 }
 
 /// The author named in [`Item::Photo`]'s document info and XMP.
@@ -113,22 +121,25 @@ pub fn get(item: Item) -> Option<PathBuf> {
     }
     std::fs::create_dir_all(path.parent()?).expect("create corpus folder");
     let bytes = match item {
-        Item::Base => base(false),
-        Item::Attachments => base(true),
+        Item::Base => base(Extra::None),
+        Item::Attachments => base(Extra::Attachments),
+        Item::ReaderExtensions => base(Extra::ReaderExtensions),
+        Item::BareField => base(Extra::BareField),
+        Item::BareValue => base(Extra::BareValue),
         Item::Pages10k => many_pages(10_000),
         Item::Heavy => heavy(),
         Item::Damaged => damaged(),
         Item::Truncated => {
-            let full = base(false);
+            let full = base(Extra::None);
             full[..60].to_vec()
         }
         Item::NotPdf => b"This is a plain text file, not a PDF.\r\n".to_vec(),
         Item::Empty => Vec::new(),
         Item::Manual => std::fs::read(
-            project_dir().join(r"bin\qpdf-12.4.2-msvc64\share\doc\qpdf\qpdf-manual.pdf"),
+            project_dir().join(r"bin\qpdf-12.4.3-msvc64\share\doc\qpdf\qpdf-manual.pdf"),
         )
         .ok()?,
-        Item::DashName | Item::AtName | Item::UnicodeName | Item::LongPath => base(false),
+        Item::DashName | Item::AtName | Item::UnicodeName | Item::LongPath => base(Extra::None),
         Item::Photo => photo(512),
         Item::SmallPhoto => photo(100),
         Item::EncryptedOpen | Item::EncryptedOwnerOnly | Item::EncryptedRc4 => {
@@ -161,6 +172,9 @@ fn path_of(item: Item) -> PathBuf {
         Item::UnicodeName => "zażółć 文件.pdf",
         Item::Photo => "photo.pdf",
         Item::SmallPhoto => "small-photo.pdf",
+        Item::ReaderExtensions => "reader-extensions.pdf",
+        Item::BareField => "bare-field.pdf",
+        Item::BareValue => "bare-value.pdf",
         Item::LongPath => {
             // 4 nested folders of 60 characters, then the file: > 300 in total.
             let mut path = dir().join("long");
@@ -186,7 +200,7 @@ fn encrypt(item: Item, path: &Path) -> Option<()> {
     let qpdf = qpdf()?;
     // `get` holds the lock, so the base is made inline instead of recursively.
     let base_path = dir().join("base-for-encryption.pdf");
-    write(&base_path, &base(false));
+    write(&base_path, &base(Extra::None));
     let mut args: Vec<String> = Vec::new();
     match item {
         Item::EncryptedOpen => args.extend([
@@ -294,15 +308,25 @@ fn hex_string(text: &str, unicode: bool) -> String {
     format!("<{hex}>")
 }
 
-fn base(with_attachments: bool) -> Vec<u8> {
-    base_pdf(with_attachments, 0)
+/// What a file built like [`Item::Base`] has more, or less.
+#[derive(Clone, Copy, PartialEq)]
+enum Extra {
+    None,
+    Attachments,
+    ReaderExtensions,
+    BareField,
+    BareValue,
+}
+
+fn base(extra: Extra) -> Vec<u8> {
+    base_pdf(extra, 0)
 }
 
 fn damaged() -> Vec<u8> {
-    base_pdf(false, 7)
+    base_pdf(Extra::None, 7)
 }
 
-fn base_pdf(with_attachments: bool, xref_shift: usize) -> Vec<u8> {
+fn base_pdf(extra: Extra, xref_shift: usize) -> Vec<u8> {
     let mut pdf = Pdf::default();
     let catalog = pdf.reserve();
     let pages = pdf.reserve();
@@ -320,10 +344,11 @@ fn base_pdf(with_attachments: bool, xref_shift: usize) -> Vec<u8> {
     }
     let kids: Vec<String> = page_ids.iter().map(|id| format!("{id} 0 R")).collect();
     pdf.set(pages, format!("<< /Type /Pages /Kids [{}] /Count 3 >>", kids.join(" ")));
+    let value = if extra == Extra::BareField { "" } else { " /V (hello)" };
     pdf.set(
         field,
         format!(
-            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (hello) /F 4 \
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name){value} /F 4 \
              /Rect [72 600 300 630] /P {} 0 R /DA (/Helv 12 Tf 0 g) >>",
             page_ids[0]
         ),
@@ -350,7 +375,7 @@ fn base_pdf(with_attachments: bool, xref_shift: usize) -> Vec<u8> {
         outlines,
         format!("<< /Type /Outlines /First {} 0 R /Last {} 0 R /Count 3 >>", items[0], items[2]),
     );
-    let names = if with_attachments {
+    let names = if extra == Extra::Attachments {
         let mut entries = Vec::new();
         let long = long_attachment_name();
         let all = HOSTILE_ATTACHMENT_NAMES.iter().copied().chain([long.as_str()]);
@@ -369,12 +394,26 @@ fn base_pdf(with_attachments: bool, xref_shift: usize) -> Vec<u8> {
     } else {
         String::new()
     };
+    let (form, perms) = match extra {
+        Extra::BareField | Extra::BareValue => ("", String::new()),
+        Extra::ReaderExtensions => {
+            // The usage rights signature (its value made up: only its
+            // presence locks a reader).
+            let signature = pdf.add(
+                "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /Contents <00> \
+                 /Reference [<< /Type /SigRef /TransformMethod /UR3 \
+                 /TransformParams << /Type /TransformParams /V /2.2 /Form [/FillIn] >> >>] >>",
+            );
+            (" /NeedAppearances true /SigFlags 2", format!(" /Perms << /UR3 {signature} 0 R >>"))
+        }
+        Extra::None | Extra::Attachments => (" /NeedAppearances true", String::new()),
+    };
     pdf.set(
         catalog,
         format!(
             "<< /Type /Catalog /Pages {pages} 0 R /Outlines {outlines} 0 R \
              /PageLabels << /Nums [0 << /S /r >> 2 << /S /D >>] >> \
-             /AcroForm << /Fields [{field} 0 R] /DA (/Helv 12 Tf 0 g) /NeedAppearances true >>{names} >>"
+             /AcroForm << /Fields [{field} 0 R] /DA (/Helv 12 Tf 0 g){form} >>{names}{perms} >>"
         ),
     );
     pdf.finish(catalog, xref_shift)

@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
+use super::inspect;
 use super::outcome::{self, Failure, Verdict};
 use super::runner::{self, Arg, Context};
 use super::secret::Secret;
@@ -98,6 +99,13 @@ impl TempFile {
         }
     }
 
+    /// A new temporary file in `dir` holding `contents`.
+    pub fn holding(dir: &Path, stem: &str, contents: &[u8]) -> io::Result<TempFile> {
+        let temp = TempFile::create(dir, stem, false)?;
+        std::fs::write(temp.path(), contents)?;
+        Ok(temp)
+    }
+
     pub fn path(&self) -> &Path {
         self.path.as_deref().unwrap_or(Path::new(""))
     }
@@ -119,6 +127,31 @@ impl Drop for TempFile {
             }
         }
     }
+}
+
+/// Free space a file from outside never takes: a tiny compressed stream can
+/// unpack into gigabytes.
+pub const DISK_RESERVE: u64 = 64 << 20;
+
+/// A file from outside — an attachment pulled out of a PDF, a file dropped
+/// from a program that only holds it — saved as `target` (or `target (2)`…):
+/// `fill` writes it into a temporary file in that folder, failing past the
+/// room it is given (the free space but [`DISK_RESERVE`]); then it is marked
+/// as coming from the Internet and only then named, never over a file. Its
+/// final path, and whether it carries the mark (FAT and exFAT have no place
+/// for one).
+pub fn save_from_outside<E: From<Failure>>(target: &Path, fill: impl FnOnce(&mut std::fs::File, u64) -> Result<(), E>) -> Result<(PathBuf, bool), E> {
+    let (Some(dir), Some(stem)) = (target.parent(), target.file_name()) else {
+        return Err(Failure::Other(t!(FailureNoFileName).into()).into());
+    };
+    let temp = TempFile::create(dir, &stem.to_string_lossy(), false).map_err(|e| outcome::from_create_error(&e))?;
+    let mut file = std::fs::OpenOptions::new().write(true).open(temp.path()).map_err(|e| outcome::from_io_error(&e))?;
+    let room = platform::free_disk_space(dir).map_or(u64::MAX, |free| free.saturating_sub(DISK_RESERVE));
+    fill(&mut file, room)?;
+    drop(file);
+    let marked = platform::mark_of_the_web(temp.path()).is_ok();
+    let path = commit(temp, target).map_err(|e| outcome::from_io_error(&e))?;
+    Ok((path, marked))
 }
 
 /// Give `temp` its final name: `desired`, or `desired (2)`, `(3)`… when taken
@@ -174,6 +207,9 @@ pub struct Target<'a> {
     /// "Keep original if not smaller": the original's size; a
     /// result at least this big is discarded unverified.
     pub keep_if_not_smaller: Option<u64>,
+    /// Forms › Flatten: the verified result is searched for the form fields
+    /// left on its pages ([`Verdict::Unflattened`]).
+    pub flattens: bool,
 }
 
 /// What came of a [`Target`].
@@ -210,7 +246,7 @@ impl Produced {
 /// Run QPDF into a temporary file (or folder), verify what it wrote, and
 /// give it its final name.
 pub fn produce(target: Target, ctx: &Context) -> Produced {
-    let Target { qpdf, mut args, desired, split_parts, input_bytes, result_password, expected_pages, keep_if_not_smaller } =
+    let Target { qpdf, mut args, desired, split_parts, input_bytes, result_password, expected_pages, keep_if_not_smaller, flattens } =
         target;
     // For a split result, the longest path a part may get.
     let longest = match &split_parts {
@@ -278,8 +314,31 @@ pub fn produce(target: Target, ctx: &Context) -> Produced {
         details.push(t!(VerificationPages, expected = count(expected_pages), found = count(pages)));
         return Produced::failed_with(Failure::VerificationFailed, details);
     }
+    if flattens {
+        let mut left = 0u64;
+        for file in &files {
+            match inspect::fields_left(qpdf, file, result_password.as_ref(), ctx) {
+                Ok(fields) => left = left.saturating_add(fields),
+                Err(Verdict::Cancelled) => return Produced::ended(Verdict::Cancelled),
+                // The result is sound; only whether a field is left is unknown.
+                Err(_) => {}
+            }
+        }
+        if left > 0 {
+            verdict = Verdict::Unflattened(left);
+        }
+    }
+    // The verification's lines name the temporary file (or folder): shown,
+    // they name the result.
+    let temp_name = temp.path().display().to_string();
     match commit(temp, &desired) {
-        Ok(path) => Produced { verdict, output: Some(path), details: details.into() },
+        Ok(path) => {
+            let shown = path.display().to_string();
+            for line in &mut details {
+                *line = line.replace(&temp_name, &shown);
+            }
+            Produced { verdict, output: Some(path), details: details.into() }
+        }
         Err(e) => Produced::failed(outcome::from_io_error(&e)),
     }
 }
@@ -315,7 +374,7 @@ fn verify(qpdf: &Path, file: &Path, password: Option<&Secret>, ctx: &Context) ->
         Verdict::Failed(failure @ (Failure::MemoryLimit | Failure::Hung)) => {
             Err(Produced::failed_with(failure, checked.stderr.lines))
         }
-        Verdict::Failed(_) | Verdict::PasswordRequired | Verdict::NotSmaller => {
+        Verdict::Failed(_) | Verdict::PasswordRequired | Verdict::NotSmaller | Verdict::Unflattened(_) => {
             Err(Produced::failed_with(Failure::VerificationFailed, checked.stderr.lines))
         }
     }

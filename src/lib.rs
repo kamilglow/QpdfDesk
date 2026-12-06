@@ -7,6 +7,8 @@
 //! the binary crate (`src/main.rs`, `src/app/`).
 
 pub mod core;
+/// Files dragged onto a window from any program.
+pub mod dropped;
 #[cfg(test)]
 mod fuzz;
 /// The window/executable icon, drawn in code and shared with `build.rs`.
@@ -21,6 +23,8 @@ pub mod settings;
 pub mod text;
 /// Background work: finding QPDF, adding files, the probe and the batch.
 pub mod tasks;
+/// Whether a newer QpdfDesk is out.
+pub mod update;
 
 // Win32 is called directly throughout; there is no other target.
 #[cfg(not(windows))]

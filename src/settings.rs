@@ -1,6 +1,6 @@
-//! Persisted settings: thread count, memory limit, language, window size and
-//! last used folder. Never the steps panel: every start begins with no step
-//! chosen.
+//! Persisted settings: thread count, memory limit, language, window size,
+//! last used folder and the update check. Never the steps panel: every
+//! start begins with no step chosen.
 //!
 //! Stored as a tiny `key=value` text file in the application's own folder (next
 //! to the executable), so a portable copy keeps its settings with it.
@@ -8,6 +8,8 @@
 //! back to defaults: settings must never crash or nag the user.
 
 use std::path::{Path, PathBuf};
+
+use crate::update::Version;
 
 /// Everything remembered between runs.
 ///
@@ -30,6 +32,15 @@ pub struct Settings {
     pub qpdf_memory_mb: Option<u64>,
     /// The language of the window (`en`…); `None` = the system's.
     pub language: Option<String>,
+    /// Look for a newer QpdfDesk at start (`check_updates=yes|no`); `None` =
+    /// not asked yet — the app asks once, and goes online only after a yes.
+    pub check_updates: Option<bool>,
+    /// When a newer release was last looked for, with an answer, in seconds
+    /// since 1970 — kept, like the next one, only while `check_updates` is a
+    /// yes: without it nothing from GitHub stays.
+    pub update_checked: Option<u64>,
+    /// The newest release found then.
+    pub latest_release: Option<Version>,
 }
 
 /// The automatic thread count: half the logical processors, at most this
@@ -150,8 +161,23 @@ impl Settings {
                     settings.qpdf_memory_mb = v.parse().ok().filter(|mb| QPDF_MEMORY_MB.contains(mb));
                 }
                 ("language", v) if !v.is_empty() => settings.language = Some(v.to_string()),
+                // Anything but a clear answer: asked again.
+                ("check_updates", v) => {
+                    settings.check_updates = match v {
+                        "yes" => Some(true),
+                        "no" => Some(false),
+                        _ => None,
+                    }
+                }
+                ("update_checked", v) => settings.update_checked = v.parse().ok(),
+                ("latest_release", v) => settings.latest_release = Version::parse(v),
                 _ => {}
             }
+        }
+        // What GitHub said counts only with a yes (`serialize` writes it so).
+        if settings.check_updates != Some(true) {
+            settings.update_checked = None;
+            settings.latest_release = None;
         }
         settings
     }
@@ -169,6 +195,17 @@ impl Settings {
         }
         if let Some(folder) = &self.last_folder {
             out.push_str(&format!("last_folder={}\n", folder.display()));
+        }
+        if let Some(check) = self.check_updates {
+            out.push_str(&format!("check_updates={}\n", if check { "yes" } else { "no" }));
+        }
+        if self.check_updates == Some(true) {
+            if let Some(when) = self.update_checked {
+                out.push_str(&format!("update_checked={when}\n"));
+            }
+            if let Some(version) = self.latest_release {
+                out.push_str(&format!("latest_release={version}\n"));
+            }
         }
         out
     }
@@ -223,8 +260,44 @@ mod tests {
             last_folder: Some(PathBuf::from(r"C:\Documents")),
             qpdf_memory_mb: Some(3000),
             language: Some("en".into()),
+            check_updates: Some(true),
+            update_checked: Some(1_761_200_000),
+            latest_release: Some(Version(1, 10, 0)),
         };
         assert_eq!(Settings::parse(&settings.serialize()), settings);
+    }
+
+    #[test]
+    fn nothing_from_github_is_kept_without_a_yes() {
+        let found = "update_checked=1792788235\nlatest_release=1.0.0\n";
+        for answer in ["check_updates=no\n", "check_updates=\n", ""] {
+            let settings = Settings::parse(&format!("{answer}{found}"));
+            assert_eq!((settings.update_checked, settings.latest_release), (None, None), "{answer:?}");
+        }
+        // Also when written: a "no" given since the check.
+        let off = Settings {
+            check_updates: Some(false),
+            update_checked: Some(1_792_788_235),
+            latest_release: Some(Version(1, 0, 0)),
+            ..Settings::default()
+        };
+        let text = off.serialize();
+        assert!(text.contains("check_updates=no") && !text.contains("update_checked") && !text.contains("latest_release"), "{text}");
+    }
+
+    #[test]
+    fn the_update_check_is_asked_for_until_answered() {
+        // A file of 1.0.0 has no answer: the app asks.
+        let older = Settings::parse("threads=\nqpdf_memory_mb=\nlanguage=\nwindow_size=800,600\n");
+        assert_eq!((older.check_updates, older.update_checked, older.latest_release), (None, None, None));
+        assert!(!older.serialize().contains("check_updates"), "no answer is written for the user");
+        assert_eq!(Settings::parse("check_updates=yes").check_updates, Some(true));
+        assert_eq!(Settings::parse("check_updates=no").check_updates, Some(false));
+        for unclear in ["", "1", "true", "YES", "maybe"] {
+            assert_eq!(Settings::parse(&format!("check_updates={unclear}")).check_updates, None, "{unclear}");
+        }
+        assert_eq!(Settings::parse("latest_release=v2.0.0\nupdate_checked=-5").latest_release, None);
+        assert_eq!(Settings::parse("update_checked=-5").update_checked, None);
     }
 
     #[test]
@@ -337,8 +410,8 @@ mod tests {
 
     #[test]
     fn random_files_give_sane_settings() {
-        const KEYS: [&str; 6] = ["threads", "window_size", "last_folder", "qpdf_memory_mb", " threads ", "x"];
-        let alphabet = crate::fuzz::chars("0123456789,-= .:\\aZ");
+        const KEYS: [&str; 9] = ["threads", "window_size", "last_folder", "qpdf_memory_mb", " threads ", "x", "check_updates", "update_checked", "latest_release"];
+        let alphabet = crate::fuzz::chars("0123456789,-= .:\\aZyesno");
         let mut rng = crate::fuzz::Rng::new(0x5EED_000A);
         for _ in 0..20_000 {
             let text: String = (0..rng.below(6)).map(|_| format!("{}={}\n", rng.pick(&KEYS), rng.text(&alphabet, 24))).collect();

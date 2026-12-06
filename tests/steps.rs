@@ -31,7 +31,7 @@ fn run_on(exe: &Path, job: &Job, input: &Path, probe: Probe) -> Produced {
     let size = std::fs::metadata(input).expect("size").len();
     let (job_object, cancel) = (common::job_object(), AtomicBool::new(false));
     let ctx = Context::new(&job_object, &cancel);
-    job.produce(exe, &[Input { path: input, size, probe: &probe, range: None, attachments: None }], &ctx).remove(0)
+    job.produce(exe, &[Input::new(input, size, &probe)], &ctx).remove(0)
 }
 
 /// The result, which must exist.
@@ -123,9 +123,18 @@ fn page_numbers_beyond_the_file_fail_cleanly() {
 fn forms_are_flattened_or_removed() {
     for exe in common::qpdf_builds() {
         let flatten = Job { forms: Some(Forms { action: FormAction::Flatten(Annotations::All), flatten_rotation: false }), ..Job::default() };
-        let text = qdf(&exe, &output(&run(&exe, &flatten, Item::Base, common::BASE, "flatten")), &[]);
+        let done = run(&exe, &flatten, Item::Base, common::BASE, "flatten");
+        assert_eq!(done.verdict, Verdict::Done, "{done:?}");
+        let text = qdf(&exe, &output(&done), &[]);
         assert!(!text.contains("/AcroForm") && !text.contains("/Widget"), "no form, no field left");
         assert!(text.contains("hello"), "the field's value is now part of the page");
+        // QPDF leaves a field with no look on the page, silent about it: the
+        // result is kept, its status says so. (A batch gives an empty one an
+        // empty look first: tests/tasks.rs.)
+        let done = run(&exe, &flatten, Item::BareField, common::BASE, "flatten-bare");
+        assert_eq!(done.verdict, Verdict::Unflattened(1), "{done:?}");
+        let text = qdf(&exe, &output(&done), &[]);
+        assert!(!text.contains("/AcroForm") && text.contains("/Widget"), "{text}");
         let remove = Job { forms: Some(Forms { action: FormAction::RemoveForm, flatten_rotation: false }), ..Job::default() };
         let done = run(&exe, &remove, Item::Base, common::BASE, "remove-form");
         assert_eq!(done.verdict, Verdict::Done, "{done:?}");
@@ -254,6 +263,18 @@ fn encryption_is_removed_with_the_password_and_restrictions_without() {
 }
 
 #[test]
+fn unlock_lifts_reader_extensions_from_a_file_not_encrypted() {
+    for exe in common::qpdf_builds() {
+        let unlock = Job { protect: Some(Protect::Unlock), ..Job::default() };
+        let done = run(&exe, &unlock, Item::ReaderExtensions, common::BASE, "reader-extensions");
+        assert_eq!(done.verdict, Verdict::Done, "{done:?}");
+        let text = qdf(&exe, &output(&done), &[]);
+        assert!(!text.contains("/Perms") && !text.contains("/UR3"), "the usage rights are gone");
+        assert!(text.contains("/SigFlags 0") && text.contains("/Widget"), "the form stays, unsigned");
+    }
+}
+
+#[test]
 fn an_encrypted_input_stays_encrypted_and_is_verified_with_its_password() {
     let Some(exe) = common::qpdf() else { return };
     let job = Job { input_password: Some(secret(USER_PASSWORD)), ..Job::optimize_lossless() };
@@ -279,6 +300,10 @@ fn output_linearizes() {
     assert_eq!(done.verdict, Verdict::DoneWithWarnings, "{done:?}");
     assert!(done.details.iter().any(|line| line.contains("outlines table")), "{:?}", done.details);
     assert!(linearized(&exe, &output(&done), &[]));
+    // Its warnings name the result, not the temporary file it was checked as.
+    let result = output(&done).display().to_string();
+    assert!(done.details.iter().filter(|line| line.starts_with("WARNING: ")).all(|line| line.contains(&result)), "{:?}", done.details);
+    assert!(done.details.iter().all(|line| !line.contains(".qpdfdesk-")), "{:?}", done.details);
 }
 
 #[test]
@@ -347,7 +372,7 @@ fn run_many(exe: &Path, job: &Job, items: &[(Item, Probe, Option<&str>)], name: 
         .iter()
         .zip(items)
         .zip(&ranges)
-        .map(|(((path, size), (_, probe, _)), range)| Input { path, size: *size, probe, range: range.as_ref(), attachments: None })
+        .map(|(((path, size), (_, probe, _)), range)| Input { range: range.as_ref(), ..Input::new(path, *size, probe) })
         .collect();
     let (job_object, cancel) = (common::job_object(), AtomicBool::new(false));
     job.produce(exe, &inputs, &Context::new(&job_object, &cancel))
@@ -527,7 +552,7 @@ fn keep_takes_a_files_own_pages_first() {
     for (name, range) in [("own.pdf", Some(&own)), ("plain.pdf", None)] {
         let (input, size) = common::copy_item(Item::Base, &dir, name);
         let job = pages_job(Select::Keep(common::range("2")), None);
-        let input = Input { path: &input, size, probe: &common::BASE, range, attachments: None };
+        let input = Input { range, ..Input::new(&input, size, &common::BASE) };
         orders.push(page_order(&exe, &output(&job.produce(&exe, &[input], &ctx).remove(0)), &[]));
     }
     assert_eq!(orders, [vec![3, 1], vec![2]], "own pages win; the field for the rest");

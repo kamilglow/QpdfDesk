@@ -44,6 +44,8 @@ tag.attachments_folder = attachments
 # ---- What became of a file ----
 verdict.done = Done
 verdict.warnings = Done with warnings
+verdict.unflattened.one = Done, {count} field left
+verdict.unflattened.many = Done, {count} fields left
 verdict.not_smaller = Not smaller (kept original)
 verdict.password = Password required
 verdict.cancelled = Cancelled
@@ -80,6 +82,7 @@ failure.attachments_unlisted = Its attachments could not be listed
 failure.no_page_count = QPDF did not report a page count
 failure.report_too_large = QPDF's report on the file is too large
 failure.report_unreadable = QPDF's report on the file could not be read
+failure.not_handed_over = The program it came from did not hand it over
 verification.pages = Pages: expected {expected}, found {found}
 verification.unknown = unknown
 
@@ -248,6 +251,7 @@ optimize.keep_inline_tip = Images written inside a page's content stay as they a
 optimize.skip_under = Skip images under
 optimize.pixels = px (Smaller)
 protect.unlock_hint = Asks for a password? Type it below.
+protect.mode_tip = Unlock also removes the limits of a file signed for Adobe Reader:\ndigital signatures stop being valid, but still show
 protect.open_password = Open password
 protect.owner_password = Owner password
 protect.repeat = Repeat
@@ -326,6 +330,7 @@ list.head_status = Status
 drop.one_pdf = Drop one PDF file here
 drop.one_folder = Drop one folder here
 drop.files_only = Drop files here, not folders
+drop.not_saved = The dropped files could not be saved to {folder}: {why}
 clear.question = Clear the list?
 clear.detail = All files and their statuses leave the list. The files on disk stay as they are.
 clear.action = Clear
@@ -334,6 +339,8 @@ qpdf.cannot_run = QPDF cannot be run: {why}
 qpdf.not_found = No QPDF next to QpdfDesk.exe — see READ_ME_FIRST.txt
 qpdf.too_old = QPDF {found} is too old — QpdfDesk needs {needed} or newer
 qpdf.unusable = QPDF does not work: {path}
+# A link under the three above, to QPDF's page of its newest release.
+qpdf.download = Download QPDF from github.com/qpdf/qpdf/releases
 # In the window title, after the app's name and version.
 qpdf.title_not_found = QPDF not found
 qpdf.title_unusable = QPDF cannot be used
@@ -392,6 +399,7 @@ details.check = {name}: Check: {health}
 details.check_trouble = {name}: Check: {health} — {line}
 details.warnings.one = {count} warning from QPDF
 details.warnings.many = {count} warnings from QPDF
+details.unflattened = a form field with a value but no look of its own cannot be flattened: it stays on the page
 
 # ---- Info, Pages and Command windows ----
 dialog.reading = Reading the file…
@@ -451,6 +459,7 @@ command.note = For cmd.exe. It writes the result directly; Start writes a tempor
 command.refused = Start would not run it — {why}
 command.passwords = Passwords show as ********: type each one in its place.
 command.keys = <key> stands for each attachment the file has (listed when it runs).
+command.blank_fields = Start also takes empty fields with no look of their own off the page (QPDF leaves them).
 command.not_checked = Not checked yet: open this again in a moment for the final command.
 
 # ---- Profiles ----
@@ -474,13 +483,26 @@ profile.not_written = {done} for now — profiles.txt could not be written: {why
 about.title = About QpdfDesk
 about.version = Version {version} · released {date}
 about.version_unreleased = Version {version} · not released yet
-about.description = A small, safe Windows GUI for QPDF: merge, split, protect, optimize, repair and clean PDF files
+about.description = Fast, lightweight Windows GUI for QPDF: merge, split, flatten, protect, optimize, repair and clean PDF files
 about.author = Author
+about.website = Website
 about.license = License
 about.qpdf = QPDF in use
 about.qpdf_not_found = not found
-about.qpdf_note = QPDF is a separate project by Jay Berkenbilt and contributors (Apache License 2.0). QpdfDesk only runs qpdf.exe; it neither includes nor links it.
+about.qpdf_note = QPDF is a separate project by Jay Berkenbilt and Manfred Holger (Apache License 2.0). QpdfDesk only runs qpdf.exe; it neither includes nor links it.
 about.copy_tip = Copy the versions, e.g. for a bug report
+about.updates = Updates
+about.check_at_start = Check at start
+about.check_now = Check now
+update.question = Check for newer versions of QpdfDesk?
+update.question_detail = Once a day at start, QpdfDesk asks GitHub which version is the newest. GitHub sees your IP address; nothing else is sent and nothing is downloaded. You can change this in About (F1).
+update.yes = Check for updates
+update.no = Don't check
+update.available = QpdfDesk {version} is available
+update.available_tip = Open the page of the newest release in the browser
+update.checking = Checking…
+update.newest = This is the newest version
+update.failed = Could not check
 
 # ---- File dialogs ----
 filter.text = Text files

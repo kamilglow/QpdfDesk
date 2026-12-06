@@ -32,11 +32,14 @@ fn main() {
     for path in ["build.rs", "src/icon.rs", "Cargo.toml", "LICENSE", "CHANGELOG.md", "lang"] {
         println!("cargo:rerun-if-changed={path}");
     }
-    // The About window's release date, author and copyright, from their one
-    // source.
+    // The About window's release date, author and copyright (without the
+    // author's address: its one link is the project's), from their one source.
     println!("cargo:rustc-env=QD_RELEASE_DATE={}", release_date());
     println!("cargo:rustc-env=QD_AUTHOR={}", author());
-    println!("cargo:rustc-env=QD_COPYRIGHT={}", license_notice());
+    println!("cargo:rustc-env=QD_COPYRIGHT={}", license_notice().split(" (https://").next().unwrap_or_default());
+    // About opens the repository in the browser: a web page, nothing else.
+    let repository = env::var("CARGO_PKG_REPOSITORY").unwrap_or_default();
+    assert!(repository.starts_with("https://"), "Cargo.toml: `repository` must be an https:// address, not {repository:?}");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("cargo always sets OUT_DIR"));
     // Every text the program shows, from the catalogs in `lang/`.
     fs::write(out_dir.join("messages.rs"), messages_source()).expect("failed to write the message list");

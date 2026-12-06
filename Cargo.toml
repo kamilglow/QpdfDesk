@@ -1,10 +1,11 @@
 [package]
 name = "qpdf-desk"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Fast, lightweight Windows GUI for QPDF: drop PDFs, tick steps, press Start. Merge, split, rotate, flatten forms and annotations, protect, optimize, repair, strip metadata — in one pass, originals never touched."
 authors = ["Kamil Głowacki"]
 license = "MIT"
+repository = "https://github.com/kamilglow/QpdfDesk"
 
 # The download is named after the product, not after the crate.
 [[bin]]

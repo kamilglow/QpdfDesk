@@ -80,7 +80,7 @@ impl Probe {
             Err(error) => return Probe::Failed(outcome::from_run_error(error)),
         };
         match outcome::judge(run) {
-            Verdict::Done | Verdict::DoneWithWarnings => {}
+            Verdict::Done | Verdict::DoneWithWarnings | Verdict::Unflattened(_) => {}
             Verdict::PasswordRequired => return Probe::NeedsPassword,
             Verdict::Failed(failure) => return Probe::Failed(failure),
             Verdict::Cancelled | Verdict::NotSmaller => return Probe::Pending,

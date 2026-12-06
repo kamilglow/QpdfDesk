@@ -84,7 +84,7 @@ const PAGE_VIEW_MAX: u64 = 10_000;
 
 /// The file a window is about: the one selected row, or the only file.
 fn chosen_file(st: &State, widgets: &mut Widgets) -> Option<(u64, PathBuf, Probe)> {
-    let selected = selected_rows(&widgets.list, st.list.len());
+    let selected = selected(&widgets.list, st.list.len());
     let index = match selected[..] {
         [index] => index,
         [] if st.list.len() == 1 => 0,
@@ -276,14 +276,14 @@ pub(super) fn open_command(state: &SharedState, widgets: &mut Widgets) {
             Err(error) => return show_status(&st, widgets, &error.sentence()),
         };
         let entries = st.list.entries();
-        let first = selected_rows(&widgets.list, entries.len()).first().copied().unwrap_or(0);
+        let first = selected(&widgets.list, entries.len()).first().copied().unwrap_or(0);
         let chosen = if job.merges() { entries } else { entries.get(first..=first).unwrap_or_default() };
         let Some(entry) = chosen.first() else { return show_status(&st, widgets, t!(StatusAddFirst)) };
         // The keys are read when the file runs; one stands for them all.
         let keys = [String::from("<key>")];
         let inputs: Vec<JobInput> = chosen
             .iter()
-            .map(|e| JobInput { path: &e.path, size: e.size, probe: &e.probe, range: e.range.as_ref(), attachments: Some(&keys[..]) })
+            .map(|e| JobInput { range: e.range.as_ref(), attachments: Some(&keys[..]), ..JobInput::new(&e.path, e.size, &e.probe) })
             .collect();
         let title = match chosen {
             [_] => display_name(&entry.path),
@@ -299,13 +299,22 @@ pub(super) fn open_command(state: &SharedState, widgets: &mut Widgets) {
         if job.lists_attachments() {
             notes.push(t!(CommandKeys).into());
         }
+        // Which fields those are is known when the file runs.
+        if job.clears_blank_fields() {
+            notes.push(t!(CommandBlankFields).into());
+        }
         // Whether it needs the password is not known yet.
         if chosen.iter().any(|e| e.probe == Probe::Pending) {
             notes.push(t!(CommandNotChecked).into());
         }
         (text, notes.join("\n"), title)
     };
-    let win = window(COMMAND_W, COMMAND_H, &t!(CommandTitle, name = title));
+    // The notes as high as they need (a wrapped label is drawn 3 px in from
+    // each edge); the window grows with them.
+    draw::set_font(Font::Helvetica, app::font_size());
+    let (_, needed) = draw::wrap_measure(&notes, COMMAND_W - 2 * MARGIN - 6, true);
+    let notes_h = (needed + 6).max(NOTES_H);
+    let win = window(COMMAND_W, COMMAND_H + notes_h - NOTES_H, &t!(CommandTitle, name = title));
     let mut col = Flex::default_fill().column();
     col.set_margin(MARGIN);
     col.set_pad(8);
@@ -319,7 +328,7 @@ pub(super) fn open_command(state: &SharedState, widgets: &mut Widgets) {
     // Shown without control or direction marks; copied exact.
     display.set_value(&printable(&text));
     let about = muted(&notes);
-    col.fixed(&about, 64);
+    col.fixed(&about, notes_h);
     let mut row = Flex::default().row();
     row.set_pad(6);
     let mut copy = sized_button(&mut row, t!(ButtonCopy));
@@ -339,9 +348,11 @@ pub(super) fn open_command(state: &SharedState, widgets: &mut Widgets) {
     show_dialog(state, widgets, win);
 }
 
-/// The command window's size.
+/// The command window's size, with notes of [`NOTES_H`].
 const COMMAND_W: i32 = 620;
 const COMMAND_H: i32 = 280;
+/// The least height of its notes.
+const NOTES_H: i32 = 64;
 
 /// The background read answered.
 pub(super) fn inspected(st: &mut State, request: u64, result: Result<Info, Verdict>) {
@@ -415,6 +426,34 @@ fn fill_lines(browser: &mut Browser, lines: impl IntoIterator<Item = String>) {
     for line in lines {
         browser.add(&line);
     }
+    browser.redraw();
+}
+
+/// Zero-based indices of the selected rows of a dialog's list
+/// (`Browser::selected_items` misses a selection made without a "current"
+/// line, so every line is asked).
+fn selected_rows(browser: &Browser, rows: usize) -> Vec<usize> {
+    (0..rows).filter(|&i| browser.selected(i as i32 + 1)).collect()
+}
+
+/// Rows at `selected` moved to `moved` (both sorted, non-empty `selected`):
+/// `repaint` the rows between the first and the last place a selected row
+/// left or reached — only those can have changed — and move the selection
+/// with them. The page view.
+fn show_moved(browser: &mut Browser, selected: &[usize], moved: &[usize], mut repaint: impl FnMut(&mut Browser, usize)) {
+    let (Some(&first), Some(&last), Some(&from), Some(&to)) = (moved.first(), moved.last(), selected.first(), selected.last()) else {
+        return;
+    };
+    for index in first.min(from)..=last.max(to) {
+        repaint(browser, index);
+    }
+    for &index in selected {
+        browser.deselect(index as i32 + 1);
+    }
+    for &index in moved {
+        browser.select(index as i32 + 1);
+    }
+    browser.make_visible(first as i32 + 1);
     browser.redraw();
 }
 

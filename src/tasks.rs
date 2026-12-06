@@ -24,13 +24,14 @@ use crate::core::filelist::{Candidate, Entry, Probe, MAX_FILES};
 use crate::core::inspect::{self, Attachment, CheckReport, Info};
 use crate::core::job::{Input, Job};
 use crate::core::outcome::Verdict;
-use crate::core::output::Produced;
+use crate::core::output::{Produced, TempFile};
 use crate::core::qpdf::{self, Missing, Qpdf};
 use crate::core::ranges::PageRange;
 use crate::core::runner::{self, Arg, Context};
 use crate::core::scandir::{is_pdf_file, scan_folder, FirstPdfs};
 use crate::core::secret::Secret;
 use crate::platform::JobObject;
+use crate::update::{self, Version};
 
 /// Wakes the UI after an event was sent.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -58,6 +59,8 @@ pub enum Event {
     Inspected { request: u64, result: Result<Info, Verdict> },
     /// Attachments were pulled out of a file, for the window that asked.
     Extracted { request: u64, extracted: Extracted },
+    /// The newest release, when GitHub told it.
+    UpdateChecked(Option<Version>),
 }
 
 fn send(tx: &Sender<Event>, notify: &Notify, event: Event) -> bool {
@@ -79,22 +82,30 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `work` on a thread of its own; the event it ends with is sent.
+fn in_background(tx: Sender<Event>, notify: Notify, work: impl FnOnce() -> Event + Send + 'static) {
+    thread::spawn(move || {
+        send(&tx, &notify, work());
+    });
+}
+
 /// Look for QPDF in the standard places (a ~64 ms process per candidate, so
 /// not on the way to the first frame).
 pub fn spawn_locate(job: Arc<JobObject>, tx: Sender<Event>, notify: Notify) {
-    thread::spawn(move || {
-        let found = qpdf::locate(&qpdf::default_candidates(), &job);
-        send(&tx, &notify, Event::Located(found));
-    });
+    in_background(tx, notify, move || Event::Located(qpdf::locate(&qpdf::default_candidates(), &job)));
+}
+
+/// Ask for the newest release ([`update::latest`]: seconds without a
+/// connection).
+pub fn spawn_update_check(tx: Sender<Event>, notify: Notify) {
+    in_background(tx, notify, || Event::UpdateChecked(update::latest()));
 }
 
 /// Turn dropped or picked paths into list candidates on a background thread:
 /// folders walked recursively, only `.pdf` files kept, each with its size and
 /// duplicate key, in natural order.
 pub fn spawn_add(paths: Vec<PathBuf>, stop: Arc<AtomicBool>, tx: Sender<Event>, notify: Notify) {
-    thread::spawn(move || {
-        send(&tx, &notify, Event::Added(collect_candidates(paths, MAX_FILES, &stop)));
-    });
+    in_background(tx, notify, move || Event::Added(collect_candidates(paths, MAX_FILES, &stop)));
 }
 
 /// What [`collect_candidates`] found.
@@ -142,9 +153,10 @@ pub fn collect_candidates(paths: Vec<PathBuf>, limit: usize, stop: &AtomicBool) 
 /// Look at one file outside the list — the overlay file — at once, not behind
 /// the files waiting for the probe.
 pub fn spawn_probe(wiring: Wiring, path: PathBuf) {
-    thread::spawn(move || {
-        let probe = probe_file(&wiring.qpdf, &path, &Context::new(&wiring.job, &AtomicBool::new(false)));
-        send(&wiring.tx, &wiring.notify, Event::OverlayProbed { path, probe });
+    let Wiring { qpdf, job, tx, notify } = wiring;
+    in_background(tx, notify, move || {
+        let probe = probe_file(&qpdf, &path, &Context::new(&job, &AtomicBool::new(false)));
+        Event::OverlayProbed { path, probe }
     });
 }
 
@@ -599,30 +611,53 @@ fn process(
     notify: &Notify,
 ) -> Vec<Produced> {
     let probes = probe_unit(qpdf, unit, parallel, ctx, tx, notify);
-    // "Remove all attachments": which ones the file has.
-    let mut keys: Vec<Option<Vec<String>>> = vec![None; unit.len()];
-    if job.lists_attachments() {
-        for (slot, (item, probe)) in keys.iter_mut().zip(unit.iter().zip(&probes)) {
-            // It gives the password only where it is needed.
-            match inspect::attachment_keys(qpdf, &item.path, probe, job.input_password.as_ref(), ctx) {
-                Ok(found) => *slot = Some(found),
-                Err(verdict) => return vec![Produced::ended(verdict); unit.len()],
-            }
-        }
-    }
+    let prepared: Result<Vec<Prepared>, Verdict> = unit.iter().zip(&probes).map(|(item, probe)| prepare(qpdf, job, &item.path, probe, ctx)).collect();
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(verdict) => return vec![Produced::ended(verdict); unit.len()],
+    };
     let inputs: Vec<Input> = unit
         .iter()
         .zip(&probes)
-        .zip(&keys)
-        .map(|((item, probe), keys)| Input {
+        .zip(&prepared)
+        .map(|((item, probe), prepared)| Input {
             path: &item.path,
             size: item.size,
             probe,
             range: item.range.as_ref(),
-            attachments: keys.as_deref(),
+            attachments: prepared.keys.as_deref(),
+            update: prepared.update.as_ref().map(TempFile::path),
         })
         .collect();
     job.produce(qpdf, &inputs, ctx)
+}
+
+/// What the arguments for a file need read from it before QPDF runs.
+#[derive(Default)]
+struct Prepared {
+    /// "Remove all attachments": the keys of the ones it has.
+    keys: Option<Vec<String>>,
+    /// Flatten: the update giving its blank fields an empty look.
+    update: Option<TempFile>,
+}
+
+/// Read from `path` what `job` needs to know of it first. Each look gives
+/// the password only where it is needed.
+fn prepare(qpdf: &Path, job: &Job, path: &Path, probe: &Probe, ctx: &Context) -> Result<Prepared, Verdict> {
+    let password = job.input_password.as_ref();
+    let mut prepared = Prepared::default();
+    if job.lists_attachments() {
+        prepared.keys = Some(inspect::attachment_keys(qpdf, path, probe, password, ctx)?);
+    }
+    if job.clears_blank_fields() {
+        prepared.update = match inspect::blank_fields(qpdf, path, probe, password, ctx) {
+            Ok(update) => update.and_then(|update| TempFile::holding(&std::env::temp_dir(), "fields", update.as_bytes()).ok()),
+            Err(Verdict::Cancelled) => return Err(Verdict::Cancelled),
+            // Not read: the fields left are counted in the result.
+            Err(_) => None,
+        };
+    }
+    Ok(prepared)
 }
 
 #[cfg(test)]

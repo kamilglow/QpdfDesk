@@ -353,6 +353,11 @@ fn pdf_date(text: &str) -> Option<String> {
 
 /// Run `args` and read stdout as JSON.
 fn json(qpdf: &Path, args: &[Arg], ctx: &Context) -> Result<Value, Verdict> {
+    parse_json(&json_text(qpdf, args, ctx)?)
+}
+
+/// Run `args` and keep stdout, JSON not yet parsed.
+fn json_text(qpdf: &Path, args: &[Arg], ctx: &Context) -> Result<Vec<u8>, Verdict> {
     let mut out = Vec::new();
     let (done, copied) = runner::run_into(qpdf, args, ctx, &mut out, MAX_JSON)?;
     if copied.over_limit {
@@ -362,7 +367,20 @@ fn json(qpdf: &Path, args: &[Arg], ctx: &Context) -> Result<Value, Verdict> {
     if !verdict.succeeded() {
         return Err(verdict);
     }
-    serde_json::from_slice(&out).map_err(|_| Verdict::Failed(Failure::Other(t!(FailureReportUnreadable).into())))
+    Ok(out)
+}
+
+fn parse_json(text: &[u8]) -> Result<Value, Verdict> {
+    serde_json::from_slice(text).map_err(|_| Verdict::Failed(Failure::Other(t!(FailureReportUnreadable).into())))
+}
+
+/// The object `value` refers to (`"12 0 R"`) among `objects` — the second
+/// element of QPDF's `qpdf` key — or `value` itself when it is not a reference.
+fn resolve<'a>(objects: &'a Value, value: &'a Value) -> &'a Value {
+    match value.as_str() {
+        Some(reference) => &objects[format!("obj:{reference}")]["value"],
+        None => value,
+    }
 }
 
 /// `run` with the password for encrypted inputs only where it is needed: at
@@ -386,20 +404,20 @@ fn with_password<'p, T>(
 }
 
 /// [`with_password`] for a run that fails with [`Verdict::PasswordRequired`].
-fn json_with_password<'p>(
+fn try_with_password<'p, T>(
     password: Option<&'p Secret>,
     probe: &Probe,
-    run: impl FnMut(Option<&Secret>) -> Result<Value, Verdict>,
-) -> Result<(Value, Option<&'p Secret>), Verdict> {
-    let (json, used) = with_password(password, probe, run, |found| *found == Err(Verdict::PasswordRequired));
-    Ok((json?, used))
+    run: impl FnMut(Option<&Secret>) -> Result<T, Verdict>,
+) -> Result<(T, Option<&'p Secret>), Verdict> {
+    let (found, used) = with_password(password, probe, run, |found| matches!(found, Err(Verdict::PasswordRequired)));
+    Ok((found?, used))
 }
 
 /// Everything the Info window shows about `path` — or why it cannot be
 /// read. `probe` is what the probe found, `password` the password for
 /// encrypted inputs.
 pub fn inspect(qpdf: &Path, path: &Path, probe: &Probe, password: Option<&Secret>, ctx: &Context) -> Result<Info, Verdict> {
-    let (overview, password) = json_with_password(password, probe, |password| {
+    let (overview, password) = try_with_password(password, probe, |password| {
         let keys = ["--json=2", "--json-key=encrypt", "--json-key=attachments", "--json-key=pagelabels", "--json-key=qpdf", "--json-object=trailer"];
         json(qpdf, &Arg::on_file(password, &keys, path), ctx)
     })?;
@@ -421,17 +439,13 @@ pub fn inspect(qpdf: &Path, path: &Path, probe: &Probe, password: Option<&Secret
         options.extend(wanted.iter().map(String::as_str));
         json(qpdf, &Arg::on_file(password, &options, path), ctx)?
     };
-    let object = |reference: Option<&str>| reference.map(|r| &objects["qpdf"][1][format!("obj:{r}")]["value"]);
-    if let Some(catalog) = object(root.as_deref()).and_then(Value::as_object) {
+    let objects = &objects["qpdf"][1];
+    let root = root.map(Value::String);
+    if let Some(catalog) = root.as_ref().and_then(|root| resolve(objects, root).as_object()) {
         info.form = catalog.contains_key("/AcroForm");
         info.bookmarks = catalog.contains_key("/Outlines");
     }
-    let dictionary = match &document_info {
-        Some(Value::String(reference)) => object(Some(reference.as_str())).and_then(Value::as_object),
-        Some(direct) => direct.as_object(),
-        None => None,
-    };
-    if let Some(dictionary) = dictionary {
+    if let Some(dictionary) = document_info.as_ref().and_then(|info| resolve(objects, info).as_object()) {
         info.metadata = metadata(dictionary);
     }
 
@@ -456,7 +470,7 @@ pub fn inspect(qpdf: &Path, path: &Path, probe: &Probe, password: Option<&Secret
 /// short run when the probe knows the count, not the three of [`inspect`]
 /// (`--show-linearization` alone prints a line per page of a linearized file).
 pub fn page_labels(qpdf: &Path, path: &Path, probe: &Probe, password: Option<&Secret>, ctx: &Context) -> Result<Info, Verdict> {
-    let (labels, password) = json_with_password(password, probe, |password| {
+    let (labels, password) = try_with_password(password, probe, |password| {
         json(qpdf, &Arg::on_file(password, &["--json=2", "--json-key=pagelabels"], path), ctx)
     })?;
     let mut info = parse_overview(&labels).info;
@@ -473,10 +487,107 @@ pub fn page_labels(qpdf: &Path, path: &Path, probe: &Probe, password: Option<&Se
 
 /// The keys of the file's attachments, for "Remove all attachments".
 pub fn attachment_keys(qpdf: &Path, path: &Path, probe: &Probe, password: Option<&Secret>, ctx: &Context) -> Result<Vec<String>, Verdict> {
-    let (json, _) = json_with_password(password, probe, |password| {
+    let (json, _) = try_with_password(password, probe, |password| {
         json(qpdf, &Arg::on_file(password, &["--json=2", "--json-key=attachments"], path), ctx)
     })?;
     Ok(json["attachments"].as_object().map(|keys| keys.keys().cloned().collect()).unwrap_or_default())
+}
+
+/// How many form fields (`/Widget` annotations) the pages of `path` have.
+/// After Forms › Flatten these are the fields QPDF could not flatten: one
+/// with no look of its own (no `/AP`, no `/NeedAppearances`) stays on the
+/// page, its form gone, and QPDF says nothing (measured on 12.4.2) — once
+/// [`blank_fields`] gave the empty ones a look, the ones with a value.
+pub fn fields_left(qpdf: &Path, path: &Path, password: Option<&Secret>, ctx: &Context) -> Result<u64, Verdict> {
+    let Some(text) = objects_with_widgets(qpdf, path, password, ctx)? else { return Ok(0) };
+    Ok(widgets_on_pages(&parse_json(&text)?))
+}
+
+/// For Forms › Flatten: QPDF JSON for `--update-from-json` that gives each
+/// empty form field with no look of its own an empty look, or `None` when
+/// the file has no such field. QPDF flattens a field by its look (`/AP`) and
+/// leaves one without it on the page; its own way to draw one
+/// (`--generate-appearances` with `/NeedAppearances`) redraws every text
+/// field, left-aligned on one line (its source, 12.4.3). An empty field
+/// shows nothing, so an empty look is its true one: given `/AP << >>` (no
+/// appearance in it) it is taken off the page (measured on 12.4.3, also
+/// with object streams, encryption and `--pages`). A field with a value
+/// and no look stays, counted by [`fields_left`].
+pub fn blank_fields(qpdf: &Path, path: &Path, probe: &Probe, password: Option<&Secret>, ctx: &Context) -> Result<Option<String>, Verdict> {
+    let (text, _) = try_with_password(password, probe, |password| objects_with_widgets(qpdf, path, password, ctx))?;
+    let Some(text) = text else { return Ok(None) };
+    Ok(blank_fields_update(&parse_json(&text)?).map(|update| update.to_string()))
+}
+
+/// Every object of `path` as QPDF's JSON, unparsed — `None` when the name
+/// `/Widget` is not in it at all: the pages are not in the `pages` key, so
+/// finding the fields reads every object (151 ms and 3.9 MB of JSON for
+/// 10 000 pages), and most files have none.
+fn objects_with_widgets(qpdf: &Path, path: &Path, password: Option<&Secret>, ctx: &Context) -> Result<Option<Vec<u8>>, Verdict> {
+    let text = json_text(qpdf, &Arg::on_file(password, &["--json=2", "--json-key=qpdf"], path), ctx)?;
+    Ok(text.windows(WIDGET.len()).any(|bytes| bytes == WIDGET).then_some(text))
+}
+
+/// The name of a form field's annotation subtype, as QPDF's JSON writes it.
+const WIDGET: &[u8] = b"\"/Widget\"";
+
+/// Deepest chain of fields above a widget followed for its value: a loop of
+/// `/Parent`s in a damaged file must end.
+const MAX_FIELD_DEPTH: usize = 32;
+
+/// The update of [`blank_fields`] from QPDF's `qpdf` key: each `/Widget`
+/// object with no `/AP` and no value, its own or a parent field's, with
+/// `/AP {}` added. Only whole objects can be updated (`--update-from-json`).
+fn blank_fields_update(json: &Value) -> Option<Value> {
+    let objects = &json["qpdf"][1];
+    let blank: Map<String, Value> = objects
+        .as_object()?
+        .iter()
+        .filter_map(|(id, object)| {
+            let widget = object["value"].as_object()?;
+            let blank = widget.get("/Subtype")? == "/Widget" && !widget.contains_key("/AP") && !has_value(objects, &object["value"]);
+            blank.then(|| {
+                let mut looked = widget.clone();
+                looked.insert("/AP".into(), Value::Object(Map::new()));
+                (id.clone(), object_of([("value", Value::Object(looked))]))
+            })
+        })
+        .collect();
+    let header = object_of([("jsonversion", Value::from(2))]);
+    (!blank.is_empty()).then(|| object_of([("qpdf", Value::Array(vec![header, Value::Object(blank)]))]))
+}
+
+/// A JSON object of `entries`. (The `json!` macro cost the program 2.5 KB,
+/// measured.)
+fn object_of<const N: usize>(entries: [(&str, Value); N]) -> Value {
+    Value::Object(entries.into_iter().map(|(key, value)| (key.to_string(), value)).collect())
+}
+
+/// Whether the field of `widget` holds a value: `/V` on it or inherited from
+/// a field above it, other than an empty string or list.
+fn has_value(objects: &Value, widget: &Value) -> bool {
+    let mut field = widget;
+    for _ in 0..MAX_FIELD_DEPTH {
+        match &field["/V"] {
+            Value::Null => field = resolve(objects, &field["/Parent"]),
+            value => return !(value == "u:" || value == "b:" || value.as_array().is_some_and(Vec::is_empty)),
+        }
+        if field.is_null() {
+            return false;
+        }
+    }
+    // Too deep to tell: left as it is.
+    true
+}
+
+/// The `/Widget` annotations in the `/Annots` of every page object of
+/// QPDF's `qpdf` key. Every page of a file QPDF wrote has `/Type /Page`.
+fn widgets_on_pages(json: &Value) -> u64 {
+    let objects = &json["qpdf"][1];
+    let Some(map) = objects.as_object() else { return 0 };
+    let pages = map.values().map(|object| &object["value"]).filter(|value| value["/Type"] == "/Page");
+    let annotations = pages.filter_map(|page| resolve(objects, &page["/Annots"]).as_array()).flatten();
+    annotations.filter(|annotation| resolve(objects, annotation)["/Subtype"] == "/Widget").count() as u64
 }
 
 /// What `qpdf --check` said about a file.
@@ -496,7 +607,7 @@ impl CheckReport {
         match &self.verdict {
             // A check never finds a file "not smaller".
             Verdict::Done | Verdict::NotSmaller => Msg::CheckOk,
-            Verdict::DoneWithWarnings => Msg::CheckWarnings,
+            Verdict::DoneWithWarnings | Verdict::Unflattened(_) => Msg::CheckWarnings,
             Verdict::PasswordRequired => Msg::CheckPassword,
             Verdict::Cancelled => Msg::CheckCancelled,
             Verdict::Failed(Failure::NotPdf) => Msg::CheckNotPdf,
@@ -656,6 +767,65 @@ mod tests {
     }
 
     #[test]
+    fn fields_left_are_the_widgets_on_pages() {
+        // Shaped as QPDF 12.4.2 gives it: annotations by reference or inline,
+        // `/Annots` itself an array or a reference to one.
+        let json = parse(
+            r#"{ "qpdf": [ { "jsonversion": 2 }, {
+                "obj:1 0 R": { "value": { "/Type": "/Page", "/Annots": ["4 0 R", "5 0 R", { "/Subtype": "/Widget" }] } },
+                "obj:2 0 R": { "value": { "/Type": "/Page", "/Annots": "3 0 R" } },
+                "obj:3 0 R": { "value": ["6 0 R", "9 0 R"] },
+                "obj:4 0 R": { "value": { "/Subtype": "/Widget", "/FT": "/Tx" } },
+                "obj:5 0 R": { "value": { "/Subtype": "/Link" } },
+                "obj:6 0 R": { "value": { "/Subtype": "/Widget" } },
+                "obj:7 0 R": { "value": { "/Subtype": "/Widget", "/Annots": ["4 0 R"] } },
+                "obj:8 0 R": { "stream": { "dict": { "/Type": "/Page" } } },
+                "trailer": { "value": { "/Root": "1 0 R" } }
+            } ] }"#,
+        );
+        // 4, the inline one and 6; not 5 (a link), 7 (on no page), 9 (missing).
+        assert_eq!(widgets_on_pages(&json), 3);
+        for nothing in ["{}", r#"{"qpdf": [{}]}"#, r#"{"qpdf": [{}, []]}"#] {
+            assert_eq!(widgets_on_pages(&parse(nothing)), 0);
+        }
+    }
+
+    #[test]
+    fn only_empty_fields_with_no_look_get_an_empty_one() {
+        let json = parse(
+            r#"{ "qpdf": [ { "jsonversion": 2 }, {
+                "obj:1 0 R": { "value": { "/Subtype": "/Widget", "/FT": "/Tx", "/T": "u:empty" } },
+                "obj:2 0 R": { "value": { "/Subtype": "/Widget", "/FT": "/Tx", "/V": "u:" } },
+                "obj:3 0 R": { "value": { "/Subtype": "/Widget", "/FT": "/Tx", "/V": "u:Kamil" } },
+                "obj:4 0 R": { "value": { "/Subtype": "/Widget", "/AP": { "/N": "9 0 R" } } },
+                "obj:5 0 R": { "value": { "/FT": "/Tx", "/V": "u:inherited", "/Kids": ["6 0 R"] } },
+                "obj:6 0 R": { "value": { "/Subtype": "/Widget", "/Parent": "5 0 R" } },
+                "obj:7 0 R": { "value": { "/FT": "/Ch", "/V": [], "/Kids": ["8 0 R"] } },
+                "obj:8 0 R": { "value": { "/Subtype": "/Widget", "/Parent": "7 0 R" } },
+                "obj:10 0 R": { "value": { "/Subtype": "/Widget", "/Parent": "11 0 R" } },
+                "obj:11 0 R": { "value": { "/Parent": "10 0 R" } },
+                "obj:12 0 R": { "value": { "/Subtype": "/Link" } },
+                "obj:13 0 R": { "stream": { "dict": { "/Subtype": "/Widget" } } },
+                "trailer": { "value": { "/Root": "14 0 R" } }
+            } ] }"#,
+        );
+        let update = blank_fields_update(&json).expect("blank fields");
+        assert_eq!(update["qpdf"][0], serde_json::json!({ "jsonversion": 2 }));
+        let ids: Vec<&String> = update["qpdf"][1].as_object().expect("objects").keys().collect();
+        // Not 3 (a value), 4 (a look), 6 (a value from its field), 10 (a loop
+        // of parents: not told), 12 (a link), 13 (a stream).
+        assert_eq!(ids, ["obj:1 0 R", "obj:2 0 R", "obj:8 0 R"]);
+        assert_eq!(
+            update["qpdf"][1]["obj:1 0 R"],
+            serde_json::json!({ "value": { "/Subtype": "/Widget", "/FT": "/Tx", "/T": "u:empty", "/AP": {} } }),
+            "the whole object, with an empty look"
+        );
+        for nothing in ["{}", r#"{"qpdf": [{}]}"#, r#"{"qpdf": [{}, []]}"#, r#"{"qpdf": [{}, {"obj:3 0 R": {"value": {"/Subtype": "/Widget", "/V": "u:x"}}}]}"#] {
+            assert_eq!(blank_fields_update(&parse(nothing)), None, "{nothing}");
+        }
+    }
+
+    #[test]
     fn check_verdicts_read_as_in_f11() {
         let report = |verdict| CheckReport { verdict, details: Vec::new() }.health();
         assert_eq!(report(Verdict::Done), "OK");
@@ -669,13 +839,13 @@ mod tests {
     /// A random JSON value shaped like QPDF's: its keys, its `u:`/`b:`/`/`
     /// strings, numbers of every size, nested up to `depth`.
     fn random_json(rng: &mut crate::fuzz::Rng, depth: u32) -> Value {
-        const KEYS: [&str; 26] = [
+        const KEYS: [&str; 29] = [
             "version", "qpdf", "pdfversion", "trailer", "value", "/Root", "/Info", "encrypt", "encrypted", "parameters",
             "method", "bits", "capabilities", "printlow", "extract", "attachments", "preferredname", "description",
-            "pagelabels", "index", "label", "/S", "/P", "/St", "/Title", "/CreationDate",
+            "pagelabels", "index", "label", "/S", "/P", "/St", "/Title", "/CreationDate", "/Type", "/Annots", "/Subtype",
         ];
-        const STRINGS: [&str; 12] =
-            ["u:", "b:00ff", "/D", "/R", "/a", "AESv3", "RC4", "1 0 R", "D:20260926213726+02'00'", "D:2026+\u{17c}", "u:\u{202E}x\n", "obj:1 0 R"];
+        const STRINGS: [&str; 14] =
+            ["u:", "b:00ff", "/D", "/R", "/a", "AESv3", "RC4", "1 0 R", "D:20260926213726+02'00'", "D:2026+\u{17c}", "u:\u{202E}x\n", "obj:1 0 R", "/Page", "/Widget"];
         let alphabet = crate::fuzz::chars("aZ09:/'+-Dz ");
         match rng.below(if depth == 0 { 4 } else { 6 }) {
             0 => Value::Null,
@@ -717,6 +887,7 @@ mod tests {
                 assert!(metadata(dictionary).iter().all(|(key, text)| clean(key) && clean(text)));
             }
             let _ = overview.root.as_deref().map(object_id);
+            let _ = widgets_on_pages(&json);
         }
     }
 }

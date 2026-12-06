@@ -13,13 +13,37 @@ use super::runner::{self, Arg, Context, Ending};
 use super::scandir::natural_path_cmp;
 use crate::platform::JobObject;
 
-/// A QPDF version `major.minor.patch`.
+/// A version `major.minor.patch` — of QPDF or of a QpdfDesk release —
+/// compared part by part as numbers (1.10.0 > 1.9.0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version(pub u32, pub u32, pub u32);
 
-/// The oldest QPDF the app works with: the
-/// security limits and every option of 1.0 are there from 12.4 on.
-pub const MIN_VERSION: Version = Version(12, 4, 0);
+impl Version {
+    /// `1.2.3` and nothing else: three numbers of at most 9 digits, without
+    /// a sign or a leading zero — a pre-release (`1.2.3-beta`) is not one.
+    /// (QPDF's own `--version` line is read by the laxer [`parse_version`].)
+    pub fn parse(text: &str) -> Option<Version> {
+        let number = |part: &str| {
+            let plain = (1..=9).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()) && (part == "0" || !part.starts_with('0'));
+            plain.then(|| part.parse().ok()).flatten()
+        };
+        let mut parts = text.split('.').map(number);
+        let version = Version(parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(version)
+    }
+}
+
+/// The oldest QPDF the app works with. 12.4 brought the security limits and
+/// every option used; 12.4.3 fixed two security flaws of 12.4.0–12.4.2
+/// (a heap overflow reading PNG-predicted streams, memory exhausted by
+/// linearization hints), whole dictionaries lost to a repeated key, and
+/// `--update-from-json` losing a change to an object in an object stream
+/// not read yet — which Forms › Flatten relies on.
+pub const MIN_VERSION: Version = Version(12, 4, 3);
+
+/// QPDF's own page of its newest release: where to get one when there is
+/// none, or only an older one.
+pub const RELEASES: &str = "https://github.com/qpdf/qpdf/releases/latest";
 
 impl std::fmt::Display for Version {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -59,7 +83,8 @@ pub enum Missing {
 
 /// Where to look, in order: next to the app — `qpdf\bin`, an unpacked
 /// official ZIP `qpdf-*\bin` (newest first), `bin` — then an installed QPDF
-/// in `program_files\qpdf*\bin` (newest first), then the absolute folders of
+/// in `program_files\qpdf\bin`, `program_files\qpdf*\bin` (newest first),
+/// then the absolute folders of
 /// `path_var`. Only files that exist are returned, each once.
 pub fn candidates(app_dir: &Path, program_files: Option<&Path>, path_var: Option<&OsStr>) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = Vec::new();
@@ -74,6 +99,12 @@ pub fn candidates(app_dir: &Path, program_files: Option<&Path>, path_var: Option
     }
     add(app_dir.join(r"bin\qpdf.exe"));
     if let Some(program_files) = program_files {
+        // Installers since 12.4.3 install to `qpdf` and replace the version
+        // there; older ones used `qpdf 12.4.2` and are not removed by the new
+        // one. Such a folder can only hold a version below 12.4.3: it comes
+        // after `qpdf` (its name sorts first), so it is run only when there is
+        // no usable QPDF there, and then says "too old", not "not found".
+        add(program_files.join(r"qpdf\bin\qpdf.exe"));
         for dir in matching_dirs(program_files, "qpdf") {
             add(dir.join(r"bin\qpdf.exe"));
         }
@@ -169,10 +200,16 @@ mod tests {
 
     #[test]
     fn versions_compare_numerically() {
-        assert!(Version(12, 4, 0) >= MIN_VERSION);
+        assert!(Version(12, 4, 3) >= MIN_VERSION);
+        assert!(Version(12, 4, 2) < MIN_VERSION, "its security flaws are fixed in 12.4.3");
         assert!(Version(12, 10, 0) > Version(12, 4, 2));
         assert!(Version(13, 0, 0) > Version(12, 99, 99));
         assert!(Version(12, 3, 9) < MIN_VERSION);
+    }
+
+    #[test]
+    fn qpdf_comes_from_its_own_releases_over_https() {
+        assert_eq!(RELEASES, "https://github.com/qpdf/qpdf/releases/latest");
     }
 
     #[test]
@@ -205,8 +242,8 @@ mod tests {
             r"app\qpdf-12.10.0-msvc64\bin\qpdf.exe",
             r"app\qpdf\bin\qpdf.exe",
             r"app\other\bin\qpdf.exe",
-            r"pf\qpdf 12.4.2\bin\qpdf.exe",
-            r"pf\QPDF\bin\qpdf.exe",
+            r"pf\QPDF 12.4.2\bin\qpdf.exe",
+            r"pf\qpdf\bin\qpdf.exe",
             r"tools\qpdf.exe",
         ] {
             touch(&root.join(exe));
@@ -218,8 +255,9 @@ mod tests {
             r"app\qpdf-12.10.0-msvc64\bin\qpdf.exe",
             r"app\qpdf-12.4.2-msvc64\bin\qpdf.exe",
             r"app\bin\qpdf.exe",
-            r"pf\qpdf 12.4.2\bin\qpdf.exe",
-            r"pf\QPDF\bin\qpdf.exe",
+            // The installer's own folder before one an older version left.
+            r"pf\qpdf\bin\qpdf.exe",
+            r"pf\QPDF 12.4.2\bin\qpdf.exe",
             r"tools\qpdf.exe",
         ]
         .iter()

@@ -5,7 +5,7 @@ mod common;
 
 use common::corpus::{self, Item};
 use qpdf_desk::core::filelist::Probe;
-use qpdf_desk::core::job::{Attachments, Files, Job, Pages, Select};
+use qpdf_desk::core::job::{Annotations, Attachments, FormAction, Forms, Files, Job, Pages, Select};
 use qpdf_desk::core::outcome::{Failure, Verdict};
 use qpdf_desk::platform::JobObject;
 use qpdf_desk::core::output::Produced;
@@ -226,6 +226,39 @@ fn a_merge_is_one_result_for_every_file_of_the_list() {
         assert_eq!(finished[&id].output.as_ref(), Some(&merged), "every file points at the one result");
     }
     assert_eq!(common::run_qpdf(&exe, &["--show-npages"], &merged).1.trim(), "9");
+}
+
+#[test]
+fn flatten_takes_the_empty_fields_with_no_look_off_the_page() {
+    let Some(exe) = common::qpdf() else { return };
+    let dir = common::scratch("batch-flatten");
+    let empty = batch_item(1, Item::BareField, &dir, "empty.pdf", Some(3));
+    let valued = batch_item(2, Item::BareValue, &dir, "valued.pdf", Some(3));
+    // The empty one again, in an object stream of a file with an open password.
+    let path = dir.join("locked.pdf");
+    let encrypt = ["--object-streams=generate", "--encrypt", "--user-password=u", "--owner-password=o", "--bits=256", "--"];
+    assert_eq!(common::qpdf_write(&exe, &encrypt, &empty.path, &path), Some(0));
+    let size = std::fs::metadata(&path).expect("written").len();
+    let locked = BatchItem { id: 3, path, size, probe: Probe::NeedsPassword, range: None };
+    let job = Job {
+        forms: Some(Forms { action: FormAction::Flatten(Annotations::All), flatten_rotation: false }),
+        input_password: Some(common::secret("u")),
+        ..Job::default()
+    };
+    let (finished, _) = run_units(exe.clone(), job, vec![vec![empty], vec![valued], vec![locked]], 2, None);
+    let widgets = |id: u64| {
+        let result = finished[&id].output.as_ref().expect("a result");
+        common::run_qpdf(&exe, &["--password=u", "--json=2", "--json-key=qpdf"], result).1.matches("\"/Widget\"").count()
+    };
+    for id in [1, 3] {
+        assert_eq!(finished[&id].verdict, Verdict::Done, "{:?}", finished[&id]);
+        assert_eq!(widgets(id), 0, "the empty field is off the page");
+    }
+    assert_eq!(finished[&2].verdict, Verdict::Unflattened(1), "a value with no look to draw it stays, said so");
+    // The updates were temporary files, gone with the batch.
+    let prefix = format!("~fields.qpdfdesk-{}-", std::process::id());
+    let left: Vec<_> = std::fs::read_dir(std::env::temp_dir()).expect("temp").flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&prefix)).collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]

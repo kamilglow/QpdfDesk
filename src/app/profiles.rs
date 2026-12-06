@@ -332,4 +332,16 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn protection_starts_at_unlock() {
+        super::super::on_fltk_thread(|| {
+            let mut col = Flex::default().column();
+            let mut middle = Flex::default().row();
+            let (.., steps) = build_steps(&mut middle, &mut col);
+            col.end();
+            let mode = ("protect.mode".to_string(), "unlock".to_string());
+            assert!(panel(&steps, &[]).contains(&mode), "most files need the lock taken off, not put on");
+        });
+    }
 }

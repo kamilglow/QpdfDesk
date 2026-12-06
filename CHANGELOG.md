@@ -2,6 +2,38 @@
 
 All notable changes to QpdfDesk. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-06
+
+### Changed
+- **Protection › Unlock** also lifts the limits a file can have without any encryption: Adobe Reader's usage rights and the signature flags of its form. Such a file used to come out unchanged. Digital signatures stop being valid; how they look stays.
+- About describes QpdfDesk as the project page does, and shows one address, the project's page, as a link to click.
+- The options of Pages line up: the pages field, *Arrange pages…* and the pages to rotate are one width.
+- **The file list draws only the rows in view**, straight from the files as they are. Sorting, removing, moving and selecting many files is several times faster, and a check of many files takes less of the processor. The list looks as before.
+- QPDF installed by its own installer since 12.4.3 (`Program Files\qpdf`) is looked for first; one left by an older installer beside it (`Program Files\qpdf 12.4.2`) only if there is none, and is then reported as too old.
+- **QPDF 12.4.3 or newer is needed.** It fixes two security flaws of 12.4.0–12.4.2 (a heap overflow reading some compressed streams, memory exhausted by a damaged linearized file) and whole parts of a PDF lost to a repeated key.
+- **Protection** starts at *Unlock* — what most files need — and lists it first; *Lock* is the second choice.
+- **Files dragged from any program**, not only Explorer: a file manager that offers the files' names as text too gave its text instead of the files. A file only an e-mail program holds — an attachment — is saved to Downloads first (marked as coming from the Internet, never over a file there), so its result lands next to it. A drop is always a copy: the program it comes from never deletes what was dropped.
+
+### Added
+- With no QPDF, or only one too old or not working, the empty list shows a link to QPDF's page of its newest release under what is wrong.
+- **Forms & annotations › Flatten** takes an empty form field with no look of its own off the page too — QPDF alone leaves it there, silently. A field with a value but no look still stays: the file's status then reads "Done, 1 field left" instead of "Done", and the status line says why. The other fields keep the look they have.
+- A file done with warnings shows the first of them, in QPDF's words, in the status line when its row is selected. A warning QPDF gave while checking the result names the result, not the temporary file it was checked as.
+- **Update check, only if you agree.** The first start asks whether to check for newer versions (`check_updates=yes|no` in `settings.txt`). With a yes, QpdfDesk asks GitHub once a day, in the background, which release is the newest; a newer one shows as a link under the steps, to its page. About (F1) turns the check on or off and has *Check now*. Nothing is downloaded or installed.
+
+### Security
+- QpdfDesk goes online only for the update check, and only after a yes; with a no it keeps nothing GitHub said. The check is one `HEAD` request to the project's `/releases/latest` page over HTTPS through Windows' own WinHTTP (Windows checks the certificate), with no cookies, no credentials and no redirect followed. Only the version in the answer's `Location` header is read, and only in the exact form of a release of this project. The page opened is always the fixed `/releases/latest`. GitHub sees the IP address and the program's version (`QpdfDesk/1.1.0`); nothing else is sent. No token or key is in the program.
+
+### Fixed
+- About, the read-me files and README name both authors of QPDF: Jay Berkenbilt and Manfred Holger.
+
+### Known limitations
+- A damaged file whose trailer has no `/Size` fails Optimization when object streams are generated (the default): QPDF (12.4.3 too) writes a result that cannot be opened, so it is not kept. Set Advanced › Object streams to Disable or Preserve, or use Repair (no step): the result is kept, with warnings.
+
+### Measured
+- Program file: 1,463 KB (the update check: about +10 KB, the new file list: +20 KB, drops from any program: +9 KB, empty fields in Flatten: +14 KB); the ZIP 692 KB.
+- The file list with 10,000 files: the window never waited longer than 16 ms — adding them (also with long names), checking them, sorting, scrolling. While the files are probed or checked, QpdfDesk itself takes about a third less processor time than with the list before. Flatten looks for a file's fields before and after: 0.15 s each on a file of 10,000 pages.
+- The update check: about 9 KB on the network (109 B sent), under a second. The window never waited for it longer than 14 ms, also with no connection; closing while it waits takes 50 ms. Memory at idle: 4.4 MB (+0.05 MB, the WinHTTP library); after a check, until the app closes, 5.6 MB (Windows keeps its network threads). Processor use while idle: none, after a check too.
+
 ## [1.0.0] - 2026-10-16
 
 The first public release.
@@ -37,7 +69,7 @@ The first public release.
 
 ### Known limitations
 - A merge keeps no bookmarks (QPDF builds it from an empty document); page labels and form fields are kept. Nor do the parts of a split file.
-- QPDF cannot open a path longer than 259 characters.
+- QpdfDesk does not accept a path longer than 259 characters.
 - Optimization › Smaller re-encodes images but never lowers their resolution. JPEG keeps the colour at half the resolution (4:2:0), which QPDF offers no way to change: for exact colours, use Lossless.
 - On FAT or exFAT drives extracted attachments cannot get the "downloaded from the internet" mark.
 

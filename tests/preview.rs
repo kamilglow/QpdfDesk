@@ -6,7 +6,7 @@ mod common;
 
 use common::corpus::Item;
 use common::range;
-use qpdf_desk::core::job::{Files, Input, Job, Optimize, Output, Pages, Privacy, Select};
+use qpdf_desk::core::job::{Files, Input, Job, Optimize, Output, Pages, Privacy, Protect, Select};
 use qpdf_desk::core::runner::Context;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -29,7 +29,7 @@ fn cmd(line: &str) -> Option<i32> {
 fn start_and_command(exe: &Path, job: &Job, files: &[(PathBuf, u64)]) -> (PathBuf, String) {
     assert_eq!(job.check(), Ok(()));
     let inputs: Vec<Input> =
-        files.iter().map(|(path, size)| Input { path, size: *size, probe: &common::BASE, range: None, attachments: None }).collect();
+        files.iter().map(|(path, size)| Input::new(path, *size, &common::BASE)).collect();
     let (job_object, cancel) = (common::job_object(), AtomicBool::new(false));
     let done = job.produce(exe, &inputs, &Context::new(&job_object, &cancel)).remove(0);
     assert!(done.verdict.succeeded(), "{done:?}");
@@ -50,6 +50,7 @@ fn the_command_makes_the_same_file_as_start() {
             pages: Some(Pages { select: Select::Keep(range("3,1")), files: Files::Each, rotate: None }),
             privacy: Some(Privacy::default()),
             optimize: Some(Optimize::default()),
+            protect: Some(Protect::Unlock),
             ..Job::default()
         };
         let (started, line) = start_and_command(&exe, &job, &[file]);

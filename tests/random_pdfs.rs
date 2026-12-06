@@ -68,7 +68,7 @@ fn damaged_files_end_in_a_verdict_and_leave_no_trace() {
         // As the app does it: the probe, then the job with what it found.
         let probe = tasks::probe_file(&exe, &input, &ctx);
         let job = Job { input_password: Some(password.duplicate()), ..Job::optimize_lossless() };
-        let input_entry = Input { path: &input, size: bytes.len() as u64, probe: &probe, range: None, attachments: None };
+        let input_entry = Input::new(&input, bytes.len() as u64, &probe);
         let done = job.produce(&exe, &[input_entry], &ctx).remove(0);
         let report = inspect::check(&exe, &input, &probe, Some(&password), &ctx);
         let _ = inspect::inspect(&exe, &input, &probe, Some(&password), &ctx);

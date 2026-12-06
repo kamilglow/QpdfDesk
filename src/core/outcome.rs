@@ -14,7 +14,7 @@
 use std::io;
 
 use super::runner::{ArgError, Captured, Ending, Finished, RunError};
-use crate::t;
+use crate::{t, tn};
 
 /// What became of one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +22,10 @@ pub enum Verdict {
     Done,
     /// QPDF exit code 3 — the result is kept.
     DoneWithWarnings,
+    /// The result is kept, but Forms › Flatten left this many form fields
+    /// on its pages: ones with no look to flatten. QPDF says nothing of
+    /// them (exit code 0, measured on 12.4.2).
+    Unflattened(u64),
     /// The result was not smaller than the original, so it was discarded
     /// ("Keep original if not smaller").
     NotSmaller,
@@ -35,6 +39,12 @@ pub enum Verdict {
 impl From<RunError> for Verdict {
     fn from(error: RunError) -> Self {
         Verdict::Failed(from_run_error(&error))
+    }
+}
+
+impl From<Failure> for Verdict {
+    fn from(failure: Failure) -> Self {
+        Verdict::Failed(failure)
     }
 }
 
@@ -87,6 +97,7 @@ impl Verdict {
         match self {
             Verdict::Done => t!(VerdictDone).into(),
             Verdict::DoneWithWarnings => t!(VerdictWarnings).into(),
+            Verdict::Unflattened(fields) => tn!(VerdictUnflattened, *fields),
             Verdict::NotSmaller => t!(VerdictNotSmaller).into(),
             Verdict::PasswordRequired => t!(VerdictPassword).into(),
             Verdict::Cancelled => t!(VerdictCancelled).into(),
@@ -96,7 +107,7 @@ impl Verdict {
 
     /// Whether a usable result exists (it may still have to be verified).
     pub fn succeeded(&self) -> bool {
-        matches!(self, Verdict::Done | Verdict::DoneWithWarnings)
+        matches!(self, Verdict::Done | Verdict::DoneWithWarnings | Verdict::Unflattened(_))
     }
 
     /// Whether the file is finished with — a new Start leaves it alone.
@@ -360,6 +371,9 @@ mod tests {
     #[test]
     fn statuses_read_as_shown() {
         assert_eq!(Verdict::DoneWithWarnings.status(), "Done with warnings");
+        assert_eq!(Verdict::Unflattened(1).status(), "Done, 1 field left");
+        assert_eq!(Verdict::Unflattened(2).status(), "Done, 2 fields left");
+        assert!(Verdict::Unflattened(1).succeeded() && Verdict::Unflattened(1).settled());
         assert_eq!(Verdict::Failed(Failure::PathTooLong).status(), "Failed: Path too long for QPDF");
         assert_eq!(Verdict::Failed(Failure::Other("x".into())).status(), "Failed: x");
         assert!(Verdict::DoneWithWarnings.succeeded() && !Verdict::Cancelled.succeeded());

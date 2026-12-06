@@ -8,21 +8,17 @@
 //! temporary file, which gets the Mark-of-the-Web and only then its name,
 //! never over an existing file. Nothing is ever opened. A tiny stream can
 //! unpack into gigabytes, so the copy stops before it takes the disk's last
-//! [`DISK_RESERVE`] bytes.
+//! [`output::DISK_RESERVE`] bytes ([`output::save_from_outside`]).
 
 use crate::t;
 use std::path::{Path, PathBuf};
 
 use super::inspect::Attachment;
 use super::outcome::{self, Failure, Verdict};
-use super::output::{self, TempFile};
+use super::output;
 use super::runner::{self, Arg, Context};
 use super::sanitize;
 use super::secret::Secret;
-use crate::platform;
-
-/// Free space an extraction never takes.
-pub const DISK_RESERVE: u64 = 64 << 20;
 
 /// What came of an extraction.
 #[derive(Debug, Default)]
@@ -107,28 +103,18 @@ fn save(
     if attachment.key.contains(['\n', '\r', '\0']) {
         return Err(Verdict::Failed(Failure::Other(t!(FailureAttachmentKey).into())));
     }
-    let (Some(dir), Some(stem)) = (target.parent(), target.file_name()) else {
-        return Err(Verdict::Failed(Failure::Other(t!(FailureNoFileName).into())));
-    };
-    let temp = TempFile::create(dir, &stem.to_string_lossy(), false).map_err(|e| Verdict::Failed(outcome::from_create_error(&e)))?;
-    let mut file = std::fs::OpenOptions::new().write(true).open(temp.path()).map_err(|e| Verdict::Failed(outcome::from_io_error(&e)))?;
-    let room = platform::free_disk_space(dir).map_or(u64::MAX, |free| free.saturating_sub(DISK_RESERVE));
     let args = Arg::on_file(password, &[&format!("--show-attachment={}", attachment.key)], pdf);
-    let (finished, copied) = runner::run_into(qpdf, &args, ctx, &mut file, room)?;
-    drop(file);
-    if copied.over_limit {
-        return Err(Verdict::Failed(Failure::NoDiskSpace));
-    }
-    if let Some(error) = &copied.error {
-        return Err(Verdict::Failed(outcome::from_io_error(error)));
-    }
-    let verdict = outcome::judge(&finished);
-    if !verdict.succeeded() {
-        return Err(verdict);
-    }
-    let marked = platform::mark_of_the_web(temp.path()).is_ok();
-    let path = output::commit(temp, target).map_err(|e| Verdict::Failed(outcome::from_io_error(&e)))?;
-    Ok((path, marked))
+    output::save_from_outside(target, |file, room| {
+        let (finished, copied) = runner::run_into(qpdf, &args, ctx, file, room)?;
+        if copied.over_limit {
+            return Err(Verdict::Failed(Failure::NoDiskSpace));
+        }
+        if let Some(error) = &copied.error {
+            return Err(Verdict::Failed(outcome::from_io_error(error)));
+        }
+        let verdict = outcome::judge(&finished);
+        if verdict.succeeded() { Ok(()) } else { Err(verdict) }
+    })
 }
 
 #[cfg(test)]

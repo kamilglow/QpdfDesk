@@ -114,8 +114,8 @@ const OBJECT_STREAMS: [Item<ObjectStreams>; 3] = [
 ];
 /// Output: in a folder of its own, or next to the original.
 const PLACES: [Item<bool>; 2] = [("original", Some(Msg::ItemPlaceOriginal), false), ("folder", Some(Msg::ItemPlaceFolder), true)];
-/// Protection: lock, or take the lock off.
-const PROTECT_MODES: [Item<bool>; 2] = [("lock", Some(Msg::ItemProtectLock), true), ("unlock", Some(Msg::ItemProtectUnlock), false)];
+/// Protection: take the lock off — what most files need — or lock.
+const PROTECT_MODES: [Item<bool>; 2] = [("unlock", Some(Msg::ItemProtectUnlock), false), ("lock", Some(Msg::ItemProtectLock), true)];
 const PRINTS: [Item<Print>; 3] = [
     ("full", Some(Msg::ItemPrintFull), Print::Full),
     ("low", Some(Msg::ItemPrintLow), Print::Low),
@@ -136,6 +136,10 @@ pub(super) struct Steps {
     panels: Vec<Flex>,
     /// The result's name, or why the job cannot run.
     result: Frame,
+    /// Under the steps, out of the way of the work: "QpdfDesk 1.2.0 is
+    /// available", a link to the release page — hidden until one is known.
+    pub(super) update_row: Flex,
+    pub(super) update_link: Frame,
     pages_select: Choice,
     pages_range: Input,
     pages_files: Choice,
@@ -378,6 +382,12 @@ pub(super) fn build_steps(middle: &mut Flex, col: &mut Flex) -> (Flex, Flex, Fle
     }
     let mut result = Frame::default();
     result.set_align(Align::Left | Align::Inside | Align::Top | Align::Wrap);
+    let mut update_row = Flex::default().row();
+    let mut update_link = link(update::LATEST_PAGE);
+    update_link.set_tooltip(t!(UpdateAvailableTip));
+    update_row.end();
+    update_row.hide();
+    panel.fixed(&update_row, STEP_H);
     panel.end();
     middle.fixed(&panel, STEPS_W);
     middle.end();
@@ -385,19 +395,26 @@ pub(super) fn build_steps(middle: &mut Flex, col: &mut Flex) -> (Flex, Flex, Fle
     let options = Flex::default().column();
     let mut panels = Vec::new();
 
-    // Pages.
+    // Pages. Its second column — the pages, Arrange pages…, the pages to
+    // rotate — is one width, enough for the button and each field's grey
+    // text; the button's margins are narrower than usual, so that at the
+    // smallest window the example after the pages still fits (measured).
+    let texts = [t!(PagesArrange), t!(PlaceholderPagesKeep), t!(PlaceholderPagesDelete), t!(PlaceholderAllPages)];
+    let second = texts.iter().map(|text| text_width(text) + 2 * LABEL_PAD).max().unwrap_or_default();
     let mut page = options_panel();
     let mut row = option_row();
     first_column(&mut row, Step::Pages.name(), true);
     let pages_select = choice(&mut row, &PAGE_MODES, PageMode::Keep, 300);
     let mut pages_range = field("");
+    row.fixed(&pages_range, second);
     pages_range.set_tooltip(t!(RangeSyntaxTip));
     hint(&mut row, t!(PagesExample), true);
     end_row(&mut page, row);
     let mut row = option_row();
     first_column(&mut row, t!(PagesFiles), false);
     let pages_files = choice(&mut row, &FILES, Files::Each, 300);
-    let mut arrange_pages = fitted_button(&mut row, t!(PagesArrange));
+    let mut arrange_pages = Button::default().with_label(t!(PagesArrange));
+    row.fixed(&arrange_pages, second);
     arrange_pages.set_tooltip(t!(PagesArrangeTip));
     let _spacer = Frame::default();
     end_row(&mut page, row);
@@ -406,6 +423,7 @@ pub(super) fn build_steps(middle: &mut Flex, col: &mut Flex) -> (Flex, Flex, Fle
     row.fixed(&rotate, label_column());
     let rotate_angle = choice(&mut row, &ANGLES, Angle::Right, 300);
     let mut rotate_range = field(t!(PlaceholderAllPages));
+    row.fixed(&rotate_range, second);
     rotate_range.set_tooltip(t!(RangeSyntaxTip));
     hint(&mut row, t!(PagesRotateHint), true);
     end_row(&mut page, row);
@@ -553,7 +571,7 @@ pub(super) fn build_steps(middle: &mut Flex, col: &mut Flex) -> (Flex, Flex, Fle
     let mut page = options_panel();
     let mut row = option_row();
     first_column(&mut row, Step::Protect.name(), true);
-    let protect_mode = choice(&mut row, &PROTECT_MODES, true, 300);
+    let protect_mode = choice(&mut row, &PROTECT_MODES, false, 300);
     let protect_hint = hint(&mut row, t!(ProtectUnlockHint), false);
     end_row(&mut page, row);
     let mut encrypt_rows = Flex::default().column();
@@ -639,6 +657,8 @@ pub(super) fn build_steps(middle: &mut Flex, col: &mut Flex) -> (Flex, Flex, Fle
         names,
         panels,
         result,
+        update_row,
+        update_link,
         pages_select,
         pages_range,
         pages_files,
@@ -840,7 +860,8 @@ fn set_placeholder(input: &mut Input, placeholder: &str) {
     }
 }
 
-fn check(row: &mut Flex, text: &str, on: bool) -> CheckButton {
+/// A check button reading `text` in `row`, as wide as its label.
+pub(super) fn check(row: &mut Flex, text: &str, on: bool) -> CheckButton {
     let mut button = CheckButton::default().with_label(text);
     button.set_value(on);
     row.fixed(&button, text_width(text) + CHECK_BOX);
@@ -1004,6 +1025,8 @@ pub(super) fn job_edited(state: &SharedState, widgets: &mut Widgets) {
     let locks = pick(&PROTECT_MODES, &steps.protect_mode);
     set_active(&mut steps.encrypt_rows, locks);
     set_label(&mut steps.protect_hint, if locks { "" } else { t!(ProtectUnlockHint) }, None);
+    // What Unlock costs, where Unlock is chosen (an empty tooltip is none).
+    steps.protect_mode.set_tooltip(if locks { "" } else { t!(ProtectModeTip) });
     set_active(&mut steps.output_folder, pick(&PLACES, &steps.output_place));
     set_active(&mut steps.split_pages, steps.split.value());
     set_label(&mut steps.overlay_info, &overlay_text(st.overlay.as_ref()), None);
@@ -1106,6 +1129,7 @@ pub(super) fn apply_own_pages(state: &SharedState, widgets: &mut Widgets, indice
     {
         let mut st = state.borrow_mut();
         st.set_own_pages(indices, range);
+        widgets.list.redraw();
         let pages = range.map_or(t!(PlaceholderAllPages), PageRange::text);
         show_status(&st, widgets, &t!(OwnPagesSet, who = what, pages = pages));
     }

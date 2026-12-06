@@ -23,7 +23,7 @@ pub fn project_dir() -> PathBuf {
 /// The unpacked official QPDF builds in `bin\` (outside git); empty when
 /// none is there — then the tests that need QPDF skip themselves.
 pub fn qpdf_builds() -> Vec<PathBuf> {
-    ["qpdf-12.4.2-msvc64", "qpdf-12.4.2-mingw64"]
+    ["qpdf-12.4.3-msvc64", "qpdf-12.4.3-mingw64"]
         .iter()
         .map(|build| project_dir().join("bin").join(build).join("bin").join("qpdf.exe"))
         .filter(|exe| exe.is_file())

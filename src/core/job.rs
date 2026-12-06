@@ -372,7 +372,11 @@ pub enum Protect {
     Encrypt(Encrypt),
     /// Remove the encryption (`--decrypt`): the open password (given as the
     /// password for encrypted inputs) and the restrictions of a file that
-    /// opens without one — to QPDF the same, so one choice, not two.
+    /// opens without one — to QPDF the same, so one choice, not two. Also
+    /// the locks of a file not encrypted at all (`--remove-restrictions`):
+    /// Adobe Reader's usage rights (`/Perms`, which `--decrypt` leaves —
+    /// measured) and `/SigFlags`; digital signatures stop being valid, their
+    /// look stays.
     Unlock,
 }
 
@@ -465,6 +469,17 @@ pub struct Input<'a> {
     /// The keys of its attachments, when "Remove all attachments" needs
     /// them ([`Job::lists_attachments`]).
     pub attachments: Option<&'a [String]>,
+    /// QPDF JSON changing some of its objects before the steps run
+    /// (`--update-from-json`): its blank fields given an empty look, for
+    /// Flatten ([`Job::clears_blank_fields`]).
+    pub update: Option<&'a Path>,
+}
+
+impl<'a> Input<'a> {
+    /// A file with no pages of its own, nothing read from it before.
+    pub fn new(path: &'a Path, size: u64, probe: &'a Probe) -> Input<'a> {
+        Input { path, size, probe, range: None, attachments: None, update: None }
+    }
 }
 
 /// A job that cannot run, and the step to blame — `None`: the password
@@ -554,6 +569,18 @@ impl Job {
     /// empty document, which has none — measured).
     pub fn lists_attachments(&self) -> bool {
         self.attachments.as_ref().is_some_and(|a| a.remove_all) && !self.merges()
+    }
+
+    /// Whether each file's blank fields must be found before QPDF runs
+    /// ([`super::inspect::blank_fields`]): Forms › Flatten on a file of its own. A
+    /// merge starts from an empty document, which is all an update reaches.
+    pub fn clears_blank_fields(&self) -> bool {
+        self.flattens() && !self.merges()
+    }
+
+    /// Whether Forms › Flatten is on.
+    fn flattens(&self) -> bool {
+        matches!(self.forms, Some(Forms { action: FormAction::Flatten(_), .. }))
     }
 
     /// Whether the job can run as chosen; per-file checks, such as page
@@ -688,7 +715,11 @@ impl Job {
     /// QPDF's arguments for `inputs`, without the output file (the output
     /// module adds it last). Never `--no-default-limits`.
     pub fn args(&self, inputs: &[Input]) -> Vec<Arg> {
-        let mut args: Vec<Arg> = self.carried(inputs).and_then(|input| self.password_arg(input.probe)).into_iter().collect();
+        let carried = self.carried(inputs);
+        let mut args: Vec<Arg> = carried.and_then(|input| self.password_arg(input.probe)).into_iter().collect();
+        if let Some(update) = carried.and_then(|input| input.update) {
+            args.push(Arg::plain(format!("--update-from-json={}", update.display())));
+        }
         args.extend(self.options());
         // Before the additions: a new file of an old one's name replaces it.
         if self.lists_attachments() {
@@ -727,7 +758,7 @@ impl Job {
                 }
                 args.push(Arg::plain("--"));
             }
-            Some(Protect::Unlock) => args.push(Arg::plain("--decrypt")),
+            Some(Protect::Unlock) => args.extend([Arg::plain("--decrypt"), Arg::plain("--remove-restrictions")]),
             None => {}
         }
         if let Some(forms) = self.forms {
@@ -772,9 +803,11 @@ impl Job {
             // Lossless: object streams, compression of every stream, flate
             // streams recompressed, resources no page uses dropped — only when
             // pages are chosen or split: QPDF looks for them only then (an
-            // image no page draws stayed in a plain rewrite, measured). Measured
-            // on 12.4.2: the QPDF manual −1 %, a 3-page file −35 %, 10 000
-            // pages −94 %.
+            // image no page draws stayed in a plain rewrite, measured). Taking
+            // every page for it (`--pages . 1-z --`) is not worth its time:
+            // on 12.4.3 the QPDF manual −0.5 % in +35 % of the time, a 100 MB
+            // file no smaller in twice the time. Measured on 12.4.2: the QPDF
+            // manual −1 %, a 3-page file −35 %, 10 000 pages −94 %.
             let object_streams = match optimize.object_streams {
                 ObjectStreams::Generate => "generate",
                 ObjectStreams::Preserve => "preserve",
@@ -877,7 +910,7 @@ impl Job {
     /// password masked — what the job does, without any file.
     pub fn describe(&self) -> String {
         let (probe, keys) = (Probe::NeedsPassword, [String::from("<key>")]);
-        let args = self.args(&[Input { path: Path::new("<input>"), size: 0, probe: &probe, range: None, attachments: Some(&keys) }]);
+        let args = self.args(&[Input { attachments: Some(&keys), ..Input::new(Path::new("<input>"), 0, &probe) }]);
         args.iter().map(masked).collect::<Vec<_>>().join(" ")
     }
 
@@ -1012,6 +1045,7 @@ impl Job {
             result_password,
             expected_pages,
             keep_if_not_smaller: self.optimize.filter(|o| o.keep_if_not_smaller && applies).map(|_| first.size),
+            flattens: self.flattens(),
         })
     }
 
@@ -1166,7 +1200,7 @@ mod tests {
 
     /// An input of 1000 bytes.
     fn input<'a>(path: &'a str, probe: &'a Probe) -> Input<'a> {
-        Input { path: Path::new(path), size: 1000, probe, range: None, attachments: None }
+        Input::new(Path::new(path), 1000, probe)
     }
 
     fn plan(job: &Job, inputs: &[Input]) -> Result<Target<'static>, Vec<Produced>> {
@@ -1227,7 +1261,7 @@ mod tests {
         };
         assert_eq!(
             job.describe(),
-            "--password=******** --decrypt --flatten-annotations=print --generate-appearances \
+            "--password=******** --decrypt --remove-restrictions --flatten-annotations=print --generate-appearances \
              --add-attachment C:\\notes.txt -- \
              --remove-info --deterministic-id --compress-streams=y --recompress-flate \
              --object-streams=generate --remove-unreferenced-resources=yes --optimize-images \
@@ -1249,7 +1283,7 @@ mod tests {
         );
         assert_eq!(job.tag(), "protected");
         let unlock = Job { protect: Some(Protect::Unlock), ..Job::default() };
-        assert_eq!((unlock.describe().as_str(), unlock.tag()), ("--decrypt --progress <input>", "unlocked"));
+        assert_eq!((unlock.describe().as_str(), unlock.tag()), ("--decrypt --remove-restrictions --progress <input>", "unlocked"));
         let with_open = Job { protect: Some(encrypt("user", "owner")), ..Job::default() };
         assert!(with_open.describe().starts_with("--encrypt --user-password=******** --owner-password=********"));
         // The passwords themselves travel only as secrets.
@@ -1381,7 +1415,11 @@ mod tests {
         let optimized = target(&Job::optimize_lossless(), &READY);
         assert_eq!(optimized.desired, Path::new(r"C:\Docs\a (optimized).pdf"));
         assert_eq!((optimized.input_bytes, optimized.expected_pages, optimized.keep_if_not_smaller), (1000, Some(10), Some(1000)));
-        assert!(optimized.result_password.is_none() && optimized.split_parts.is_none());
+        assert!(optimized.result_password.is_none() && optimized.split_parts.is_none() && !optimized.flattens);
+        // Only flattening looks for the fields it left.
+        let forms = |action| Job { forms: Some(Forms { action, flatten_rotation: false }), ..Job::default() };
+        assert!(target(&forms(FormAction::Flatten(Annotations::Screen)), &READY).flattens);
+        assert!(!target(&forms(FormAction::RemoveForm), &READY).flattens);
         // Keeping the original applies to Optimize alone.
         let with_privacy = Job { privacy: Some(Privacy::default()), ..Job::optimize_lossless() };
         assert_eq!(target(&with_privacy, &READY).keep_if_not_smaller, None);
@@ -1464,7 +1502,7 @@ mod tests {
         fn inputs<'a>(ten: &'a Probe, second: &'a Probe, from_two: &'a PageRange) -> [Input<'a>; 3] {
             [
                 input(r"C:\x\a.pdf", ten),
-                Input { path: Path::new(r"C:\y\b.pdf"), size: 500, probe: second, range: None, attachments: None },
+                Input::new(Path::new(r"C:\y\b.pdf"), 500, second),
                 Input { range: Some(from_two), ..input(r"C:\y\c.pdf", ten) },
             ]
         }
@@ -1563,6 +1601,24 @@ mod tests {
         let merging = Job { pages: merge_step(Files::Merge, Select::All), ..attach(&[], true) };
         assert!(!merging.lists_attachments());
         assert!(attach(&[], true).work_key() != attach(&[], false).work_key());
+    }
+
+    #[test]
+    fn flatten_updates_a_file_of_its_own_before_its_steps() {
+        let forms = |action| Job { forms: Some(Forms { action, flatten_rotation: false }), ..Job::default() };
+        let flatten = forms(FormAction::Flatten(Annotations::All));
+        assert!(flatten.clears_blank_fields() && !forms(FormAction::RemoveForm).clears_blank_fields());
+        let update = Path::new(r"C:\Temp\~fields.tmp");
+        let target = plan(&flatten, &[Input { update: Some(update), ..input(r"C:\Docs\a.pdf", &READY) }]).expect("target");
+        assert_eq!(
+            words(&target.args),
+            r"--update-from-json=C:\Temp\~fields.tmp --flatten-annotations=all --generate-appearances --progress C:\Docs\a.pdf"
+        );
+        // A merge starts from an empty document: an update reaches nothing.
+        let merging = Job { pages: merge_step(Files::Merge, Select::All), ..forms(FormAction::Flatten(Annotations::All)) };
+        assert!(!merging.clears_blank_fields());
+        let both = [Input { update: Some(update), ..input(r"C:\Docs\a.pdf", &READY) }, input(r"C:\Docs\b.pdf", &READY)];
+        assert!(!words(&plan(&merging, &both).expect("target").args).contains("--update-from-json"));
     }
 
     #[test]

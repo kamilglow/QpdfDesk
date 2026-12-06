@@ -330,6 +330,45 @@ pub fn mark_of_the_web(path: &Path) -> io::Result<()> {
     std::fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n")
 }
 
+/// A Windows `GUID`.
+#[repr(C)]
+#[derive(PartialEq, Eq)]
+pub struct Guid(pub u32, pub u16, pub u16, pub [u8; 8]);
+
+/// A Windows `POINT`, in screen pixels.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// The user's Downloads folder (`FOLDERID_Downloads`, wherever it was moved).
+pub fn downloads_dir() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    const FOLDERID_DOWNLOADS: Guid = Guid(0x374D_E290, 0x123F, 0x4565, [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B]);
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: *mut core::ffi::c_void, path: *mut *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(memory: *mut core::ffi::c_void);
+    }
+    let mut path: *mut u16 = std::ptr::null_mut();
+    // SAFETY: Windows allocates the path, which is freed once copied (also
+    // after a failure, as the documentation asks).
+    unsafe {
+        let found = SHGetKnownFolderPath(&FOLDERID_DOWNLOADS, 0, std::ptr::null_mut(), &mut path) == 0 && !path.is_null();
+        let dir = found.then(|| {
+            let length = (0..).take_while(|&i| *path.add(i) != 0).count();
+            PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, length)))
+        });
+        CoTaskMemFree(path.cast());
+        dir
+    }
+}
+
 /// The local date and time as `2026-10-10 17:45` (for a report).
 pub fn local_time() -> String {
     let mut now = sys::SystemTime::default();
@@ -493,6 +532,111 @@ pub fn pid_is_this_app(pid: u32) -> bool {
             _ => true,
         };
         running && ours
+    }
+}
+
+/// WinHTTP: the HTTPS client that comes with Windows.
+mod web {
+    use core::ffi::c_void;
+
+    /// The system's proxy settings, auto-detection included.
+    pub const ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+    pub const HTTPS_PORT: u16 = 443;
+    pub const FLAG_SECURE: u32 = 0x0080_0000;
+    pub const OPTION_DISABLE_FEATURE: u32 = 63;
+    pub const DISABLE_COOKIES: u32 = 0x1;
+    pub const DISABLE_REDIRECTS: u32 = 0x2;
+    /// Never answers a server's (or a proxy's) request for credentials.
+    pub const DISABLE_AUTHENTICATION: u32 = 0x4;
+    pub const QUERY_STATUS_CODE: u32 = 19;
+    pub const QUERY_LOCATION: u32 = 33;
+    pub const QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+    #[link(name = "winhttp")]
+    extern "system" {
+        pub fn WinHttpOpen(agent: *const u16, access: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> *mut c_void;
+        pub fn WinHttpSetTimeouts(handle: *mut c_void, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
+        pub fn WinHttpConnect(session: *mut c_void, server: *const u16, port: u16, reserved: u32) -> *mut c_void;
+        pub fn WinHttpOpenRequest(
+            connection: *mut c_void,
+            verb: *const u16,
+            object: *const u16,
+            version: *const u16,
+            referrer: *const u16,
+            accept_types: *const *const u16,
+            flags: u32,
+        ) -> *mut c_void;
+        pub fn WinHttpSetOption(handle: *mut c_void, option: u32, buffer: *const c_void, length: u32) -> i32;
+        pub fn WinHttpSendRequest(
+            request: *mut c_void,
+            headers: *const u16,
+            headers_length: u32,
+            optional: *const c_void,
+            optional_length: u32,
+            total_length: u32,
+            context: usize,
+        ) -> i32;
+        pub fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
+        pub fn WinHttpQueryHeaders(
+            request: *mut c_void,
+            info: u32,
+            name: *const u16,
+            buffer: *mut c_void,
+            length: *mut u32,
+            index: *mut u32,
+        ) -> i32;
+        pub fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
+    }
+}
+
+/// Longest `Location` read, in UTF-16 units; a longer one is not ours.
+const MAX_LOCATION: usize = 512;
+/// Each step of the request (name lookup, connection, sending, the answer).
+const WEB_TIMEOUT_MS: i32 = 8_000;
+
+/// Where an HTTPS `HEAD` of `https://{host}{path}` redirects to: the
+/// `Location` of a 3xx answer; `None` for any other answer or none at all
+/// (no connection, a timeout, a refused certificate). One request through
+/// WinHTTP — Windows' own TLS, certificate checks and proxy settings — that
+/// sends the request line, the host and `agent`, nothing else: no cookies,
+/// no credentials, no redirect followed, no body read.
+pub fn https_redirect(host: &str, path: &str, agent: &str) -> Option<String> {
+    use core::ffi::c_void;
+    use std::ptr::{null, null_mut};
+
+    /// A WinHTTP handle, closed when dropped (the request before its
+    /// connection before its session: declared in that order, dropped in
+    /// the reverse).
+    struct Handle(*mut c_void);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { web::WinHttpCloseHandle(self.0) };
+        }
+    }
+    let handle = |raw: *mut c_void| (!raw.is_null()).then_some(Handle(raw));
+    let ok = |done: i32| (done != 0).then_some(());
+    let (agent, host, path, verb) = (wide(agent), wide(host), wide(path), wide("HEAD"));
+    unsafe {
+        let session = handle(web::WinHttpOpen(agent.as_ptr(), web::ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0))?;
+        ok(web::WinHttpSetTimeouts(session.0, WEB_TIMEOUT_MS, WEB_TIMEOUT_MS, WEB_TIMEOUT_MS, WEB_TIMEOUT_MS))?;
+        let connection = handle(web::WinHttpConnect(session.0, host.as_ptr(), web::HTTPS_PORT, 0))?;
+        let request =
+            handle(web::WinHttpOpenRequest(connection.0, verb.as_ptr(), path.as_ptr(), null(), null(), null(), web::FLAG_SECURE))?;
+        let off: u32 = web::DISABLE_COOKIES | web::DISABLE_REDIRECTS | web::DISABLE_AUTHENTICATION;
+        ok(web::WinHttpSetOption(request.0, web::OPTION_DISABLE_FEATURE, (&off as *const u32).cast(), 4))?;
+        ok(web::WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0))?;
+        ok(web::WinHttpReceiveResponse(request.0, null_mut()))?;
+        let (mut status, mut length) = (0u32, 4u32);
+        let info = web::QUERY_STATUS_CODE | web::QUERY_FLAG_NUMBER;
+        ok(web::WinHttpQueryHeaders(request.0, info, null(), (&mut status as *mut u32).cast(), &mut length, null_mut()))?;
+        if !(300..400).contains(&status) {
+            return None;
+        }
+        let mut location = [0u16; MAX_LOCATION];
+        let mut length = (MAX_LOCATION * 2) as u32;
+        ok(web::WinHttpQueryHeaders(request.0, web::QUERY_LOCATION, null(), location.as_mut_ptr().cast(), &mut length, null_mut()))?;
+        let units = (length as usize / 2).min(MAX_LOCATION);
+        String::from_utf16(&location[..units]).ok()
     }
 }
 

@@ -31,6 +31,7 @@ fn target(exe: &Path, args: Vec<Arg>, desired: PathBuf) -> Target<'_> {
         result_password: None,
         expected_pages: None,
         keep_if_not_smaller: None,
+        flattens: false,
     }
 }
 
@@ -40,7 +41,7 @@ fn rewrite(exe: &Path, input: &Path, ctx: &Context, pages: Option<u64>) -> Produ
     let size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
     let job = Job { optimize: Some(Optimize { keep_if_not_smaller: false, ..Optimize::default() }), ..Job::default() };
     let probe = common::probe(pages);
-    job.produce(exe, &[Input { path: input, size, probe: &probe, range: None, attachments: None }], ctx).remove(0)
+    job.produce(exe, &[Input::new(input, size, &probe)], ctx).remove(0)
 }
 
 #[test]

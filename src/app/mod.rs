@@ -13,9 +13,9 @@
 //! the model in `core::filelist`; rows are re-rendered from it. Labels that may carry a
 //! path double every `@`.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +34,7 @@ use fltk::{
     menu::MenuButton,
     misc::Progress,
     prelude::*,
+    table::TableRow,
     window::Window,
 };
 
@@ -51,6 +52,7 @@ use qpdf_desk::platform::{self, JobObject, StayAwake};
 use qpdf_desk::report;
 use qpdf_desk::settings::{self, Settings};
 use qpdf_desk::tasks::{self, Batch, BatchItem, Collected, Errand, Event as Work, Notify, Prober, Task, Unit, Wiring};
+use qpdf_desk::update::{self, Version};
 
 mod dialogs;
 mod dnd;
@@ -191,6 +193,9 @@ struct State {
     qpdf: Option<Qpdf>,
     /// Why there is none, once the search has ended without one.
     qpdf_problem: Option<String>,
+    /// Where the empty list drew the link to QPDF's releases under
+    /// `qpdf_problem` (x, y, w, h) — a click there opens it.
+    qpdf_link: Cell<Option<(i32, i32, i32, i32)>>,
     /// The one Job Object of every QPDF process.
     job_object: Option<Arc<JobObject>>,
     prober: Option<Prober>,
@@ -201,22 +206,18 @@ struct State {
     /// Stops the additions being collected now ([`cancel_adding`]).
     add_stop: Arc<AtomicBool>,
     /// Additions collected and waiting for the list, in the order they came.
-    incoming: std::collections::VecDeque<Incoming>,
-    /// Rows of the list up in the list widget; the rest come in the next
-    /// turns of the event loop ([`paint_rows`]).
-    shown: usize,
-    /// Rows to repaint in the next turns of the event loop.
-    stale: std::collections::BTreeSet<usize>,
+    incoming: VecDeque<Incoming>,
     tx: Sender<Work>,
     rx: Receiver<Work>,
     notify: Notify,
-    /// Last folder used in a file dialog (persisted).
-    last_folder: Option<PathBuf>,
     threads: usize,
     /// Index of the row under the mouse pointer, if any.
     hover: Option<usize>,
-    /// The layout the rows were last rendered with — kept in step by
-    /// `rebuild_rows`, `fit_rows` and the resize callback.
+    /// The row the keys are on, and where a Shift selection starts.
+    focus: Option<usize>,
+    anchor: Option<usize>,
+    /// The layout the rows are drawn with — kept in step by `fit_list` and
+    /// the resize callback.
     cols: Columns,
     /// The job as the steps panel sets it, when it can run — refreshed
     /// on every edit, never polled.
@@ -231,7 +232,7 @@ struct State {
     /// recognised.
     requests: u64,
     /// Dev builds: what to do as soon as everything is ready — `start` the
-    /// batch (`QD_START`), or open a tool (`QD_TOOL=check|info|pages|extract|command|about|clear|sort`).
+    /// batch (`QD_START`), or open a tool (`QD_TOOL=check|info|pages|extract|command|about|check-now|clear|sort|scroll`).
     #[cfg(debug_assertions)]
     autostart: Option<String>,
     /// Dev builds (`QD_TOOL=extract`): Extract all once Info has read the file.
@@ -242,6 +243,9 @@ struct State {
     retired: Vec<Errand>,
     /// The app's folder (`settings.txt`, `profiles.txt`), when known.
     data_dir: Option<PathBuf>,
+    /// `settings.txt` as read, with the last folder and the update check's
+    /// answers since; the window size is added when it is written.
+    settings: Settings,
     /// The saved profiles, by name, and the one last loaded or saved.
     profiles: Vec<qpdf_desk::profiles::Profile>,
     profile: Option<String>,
@@ -267,24 +271,25 @@ impl From<Collected> for Incoming {
     }
 }
 
-/// Most rows added or repainted in one turn of the event loop: 10 000 at once
-/// kept the window busy 58 ms when added and 61 ms when a batch took them (the
-/// limit is 50, measured); 2 000 take about 12 ms.
-const ROWS_PER_TURN: usize = 2_000;
+/// Most files taken into the list in one turn of the event loop: 100 000 at
+/// once kept the window busy 150–190 ms (taking them in, measuring their
+/// names, handing them to the probe; the table itself 4 ms), 2 000 a turn at
+/// most 31 ms (measured).
+const FILES_PER_TURN: usize = 2_000;
 
 impl State {
     /// The rows the list will have once every queued addition is in — the
-    /// columns are sized for them at once, so the rows already shown need
-    /// not be cut anew on the way (a `#` column one digit wider).
+    /// `#` column is sized for them at once, so it does not grow on the way.
     fn rows_ahead(&self) -> usize {
         (self.list.len() + self.incoming.iter().map(|incoming| incoming.candidates.len()).sum::<usize>()).min(MAX_FILES)
     }
 
-    /// Take the next files of the queued additions into the list (`None`
-    /// when none are queued), with the message once an addition is all in.
-    fn take_incoming(&mut self) -> Option<Option<String>> {
+    /// Take the next files of the queued additions into the list, for the
+    /// probe too (`None` when none are queued): the widest of their names,
+    /// and the message once an addition is all in.
+    fn take_incoming(&mut self) -> Option<(i32, Option<String>)> {
         let incoming = self.incoming.front_mut()?;
-        let chunk: Vec<Candidate> = incoming.candidates.by_ref().take(ROWS_PER_TURN).collect();
+        let chunk: Vec<Candidate> = incoming.candidates.by_ref().take(FILES_PER_TURN).collect();
         let done = incoming.candidates.len() == 0;
         let added = self.list.add(chunk);
         let new = added.added;
@@ -296,13 +301,14 @@ impl State {
         }
         // New files are the last ones (looking each up by id would be
         // quadratic — 265 ms on the UI thread for 10 000, measured).
-        let first_new = self.list.len() - new;
-        let fresh: Vec<(u64, PathBuf)> = self.list.entries()[first_new..].iter().map(|e| (e.id, e.path.clone())).collect();
+        let fresh = &self.list.entries()[self.list.len() - new..];
+        let names = widest_name(fresh.iter().map(|entry| &entry.path));
         if let Some(prober) = &self.prober {
-            prober.enqueue(fresh);
+            prober.enqueue(fresh.iter().map(|e| (e.id, e.path.clone())).collect());
         }
-        Some(message)
+        Some((names, message))
     }
+
     /// The row of file `id` and its entry.
     fn entry(&mut self, id: u64) -> Option<(usize, &mut Entry)> {
         match self.batch.as_ref().and_then(|running| running.rows.get(&id).copied()) {
@@ -311,13 +317,11 @@ impl State {
         }
     }
 
-    /// `change` the entry of file `id` (when still on the list), and repaint
-    /// its row in the next turns.
-    fn touch(&mut self, id: u64, change: impl FnOnce(&mut Entry)) {
-        if let Some((index, entry)) = self.entry(id) {
-            change(entry);
-            self.stale.insert(index);
-        }
+    /// `change` the entry of file `id`, when still on the list; its row.
+    fn touch(&mut self, id: u64, change: impl FnOnce(&mut Entry)) -> Option<usize> {
+        let (index, entry) = self.entry(id)?;
+        change(entry);
+        Some(index)
     }
 
     /// Whether some file has pages of its own.
@@ -328,10 +332,7 @@ impl State {
     /// Give the rows at `indices` their own pages: a result made from
     /// other pages of theirs is out of date.
     fn set_own_pages(&mut self, indices: &[usize], range: Option<&PageRange>) {
-        let changed = self.list.set_range(indices, range);
-        // Repainted in the next turns: Ctrl+A over 10 000 rows.
-        self.stale.extend(changed.iter().copied());
-        app::awake();
+        self.list.set_range(indices, range);
     }
 
     /// What background work needs, once QPDF is known.
@@ -365,10 +366,9 @@ struct Widgets {
     check: MenuButton,
     /// Info about the selected file; Enter on the list does the same.
     info: Button,
-    /// The list's frame, holding its header and the list.
+    /// The list's frame, and the list.
     list_box: Flex,
-    list_head: Frame,
-    list: Browser,
+    list: TableRow,
     /// The steps panel, the options area and the password row — fixed
     /// while a batch runs.
     steps_panel: Flex,
@@ -482,7 +482,7 @@ pub fn run() {
 
     let mut middle = Flex::default().row();
     middle.set_pad(MARGIN - 4);
-    let (list_box, list_head, list) = framed_list();
+    let (list_box, list) = framed_list();
     let (steps_panel, options, password_row, steps) = build_steps(&mut middle, &mut col);
 
     // Bottom row: Start ⇄ Cancel, the overall bar, what is happening, the
@@ -555,7 +555,6 @@ pub fn run() {
         check,
         info,
         list_box,
-        list_head,
         list,
         steps_panel,
         options,
@@ -573,20 +572,20 @@ pub fn run() {
         list: FileList::default(),
         qpdf: None,
         qpdf_problem,
+        qpdf_link: Cell::new(None),
         job_object: job_object.ok(),
         prober,
         batch: None,
         adding: 0,
         add_stop: Arc::new(AtomicBool::new(false)),
-        incoming: std::collections::VecDeque::new(),
-        shown: 0,
-        stale: std::collections::BTreeSet::new(),
+        incoming: VecDeque::new(),
         tx,
         rx,
         notify,
-        last_folder: saved.last_folder.clone(),
         threads: saved.threads(),
         hover: None,
+        focus: None,
+        anchor: None,
         job: None,
         overlay: None,
         attach: Vec::new(),
@@ -599,16 +598,18 @@ pub fn run() {
         retired: Vec::new(),
         profiles: app_dir.as_deref().map(qpdf_desk::profiles::load).unwrap_or_default(),
         data_dir: app_dir.clone(),
+        settings: saved,
         profile: None,
         defaults: Vec::new(),
         baseline: Vec::new(),
     }));
 
+    draw_list(&widgets.list, &state);
     wire_callbacks(&mut win, &widgets, &state);
     wire_steps(&widgets, &state);
     {
         let mut st = state.borrow_mut();
-        rebuild_rows(&mut st, &mut widgets);
+        fit_list(&mut st, &mut widgets, 0);
         if st.qpdf_problem.is_some() {
             widgets.win.set_label(&app_title(Some(t!(QpdfTitleUnusable))));
         }
@@ -647,6 +648,23 @@ pub fn run() {
         show_status(&st, &mut widgets, &idle_status(&st));
     }
 
+    // Updates: asked once, before the app ever goes online; then looked for
+    // at most once a day, in the background. A newer release found before
+    // shows at once.
+    if state.borrow().settings.check_updates.is_none() {
+        let yes = ask_update_check(&widgets.win);
+        let mut st = state.borrow_mut();
+        st.settings.check_updates = Some(yes);
+        save_settings(&st, &widgets.win);
+    }
+    {
+        let st = state.borrow();
+        show_update(&mut widgets, st.settings.latest_release);
+        if st.settings.check_updates == Some(true) && update::due(st.settings.update_checked) {
+            tasks::spawn_update_check(st.tx.clone(), Arc::clone(&st.notify));
+        }
+    }
+
     // Dev builds: QD_ADD="path;path" pre-fills the list and QD_START starts
     // the batch once QPDF is found, so rows, statuses and progress can be
     // checked with real files without driving the native file dialog.
@@ -673,8 +691,7 @@ pub fn run() {
     // Main loop: drain background events on every wake (immediate on `awake`).
     while app.wait() {
         if ABOUT_ASKED.swap(false, Ordering::Relaxed) {
-            let qpdf = state.borrow().qpdf.clone();
-            about(&widgets.win, qpdf.as_ref());
+            about(&state, &widgets);
         }
         pump_events(&state, &mut widgets);
     }
@@ -695,21 +712,50 @@ pub fn run() {
     drop(batch);
     drop(prober);
 
-    if let Some(dir) = app_dir {
-        let st = state.borrow();
-        // Not the panel: every start begins with no step chosen.
-        Settings { window_size: Some((win.w(), win.h())), last_folder: st.last_folder.clone(), ..saved }.save(&dir);
+    save_settings(&state.borrow(), &win);
+}
+
+/// Write `settings.txt` now: the window's size, the last folder, the rest as
+/// remembered — not the panel: every start begins with no step chosen.
+fn save_settings(st: &State, win: &Window) {
+    if let Some(dir) = &st.data_dir {
+        Settings { window_size: Some((win.w(), win.h())), ..st.settings.clone() }.save(dir);
     }
 }
 
+/// What GitHub said: remembered (the check at start then waits a day) and
+/// shown when newer, which it returns.
+fn release_found(st: &mut State, widgets: &mut Widgets, latest: Version) -> Option<Version> {
+    st.settings.update_checked = Some(update::now());
+    st.settings.latest_release = Some(latest);
+    save_settings(st, &widgets.win);
+    show_update(widgets, Some(latest))
+}
+
+/// The link under the steps to the release page of `latest` when it is
+/// newer than this program, which it returns; hidden otherwise.
+fn show_update(widgets: &mut Widgets, latest: Option<Version>) -> Option<Version> {
+    let steps = &mut widgets.steps;
+    let newer = update::newer(latest);
+    match newer {
+        Some(newer) => {
+            fit_link(&mut steps.update_row, &mut steps.update_link, &t!(UpdateAvailable, version = newer));
+            steps.update_row.show();
+        }
+        None => steps.update_row.hide(),
+    }
+    widgets.steps_panel.layout();
+    newer
+}
+
 /// Every event of every window, before FLTK sends it on: the drags
-/// ([`dnd::answer`]) and F1, which asks for About. Not `app::add_handler`:
+/// ([`dnd::is_drag`]: refused) and F1, which asks for About. Not `app::add_handler`:
 /// fltk-rs 1.5 drops a handler's answer, and FLTK took what was left in its
 /// place as "handled" for the window messages it does not know itself — the
 /// title stopped changing (measured).
 fn dispatch(event: Event, win: app::WindowPtr) -> bool {
-    if let Some(answer) = dnd::answer(event) {
-        return answer;
+    if dnd::is_drag(event) {
+        return false;
     }
     if matches!(event, Event::KeyDown | Event::Shortcut) && app::event_key() == Key::F1 {
         ABOUT_ASKED.store(true, Ordering::Relaxed);
@@ -813,113 +859,47 @@ fn wire_callbacks(win: &mut Window, widgets: &Widgets, state: &SharedState) {
     // Column widths and name ellipses follow the window size.
     {
         let state = state.clone();
-        widgets.list.clone().resize_callback(move |browser, _x, _y, _w, _h| {
+        widgets.list.clone().resize_callback(move |list, _x, _y, _w, _h| {
             // try_borrow_mut: resizes can fire while another callback holds the
             // state; skipping one cosmetic re-render is harmless then.
             let Ok(mut st) = state.try_borrow_mut() else { return };
-            let cols = resized(browser, &st);
-            set_columns(browser, cols);
-            // A drag fires this dozens of times a second — repaint rows only
-            // when the truncation could actually differ, a turn at a time.
-            if recuts(&st, st.cols, cols) {
-                let shown = st.shown;
-                st.stale.extend(0..shown);
-                app::awake();
-            }
-            st.cols = cols;
+            st.cols = resized(list, &st);
+            set_columns(list, st.cols);
         });
     }
 
-    // Selecting a single row shows its full status in the status line — the
-    // list cell may be cut short.
+    // Keys and the mouse on the list (`list_event`).
     {
         let state = state.clone();
         let mut w = widgets.clone();
-        widgets.list.clone().set_callback(move |browser| {
-            let Ok(st) = state.try_borrow() else { return };
-            let selected = selected_rows(browser, st.list.len());
-            if let [index] = selected[..] {
-                if let Some(entry) = st.list.entries().get(index) {
-                    show_status(&st, &mut w, &entry_details(entry));
-                }
-            }
-        });
-    }
-
-    // Keys and the mouse on the list: Delete removes, Ctrl+↑/↓ move the
-    // selection and Ctrl+Home/End to the top or bottom, a double-click
-    // shows the result in Explorer; hover highlights the row under the pointer.
-    {
-        let state = state.clone();
-        let mut w = widgets.clone();
-        widgets.list.clone().handle(move |browser, event| match event {
-            Event::KeyDown if app::event_key() == Key::Delete => {
-                remove_selected(&state, &mut w);
-                true
-            }
-            Event::KeyDown if app::is_event_ctrl() => {
-                let step = match app::event_key() {
-                    Key::Up => Move::Up,
-                    Key::Down => Move::Down,
-                    Key::Home => Move::Top,
-                    Key::End => Move::Bottom,
-                    _ => return false,
-                };
-                move_selected(&state, &mut w, step);
-                true
-            }
-            Event::KeyDown if matches!(app::event_key(), Key::Enter | Key::KPEnter) => {
-                open_info(&state, &mut w);
-                true
-            }
-            // On release the row is already selected; the event still goes on
-            // to the list's own handling.
-            Event::Released if app::event_clicks() => {
-                reveal_row(&state, browser);
-                false
-            }
-            Event::Enter | Event::Move => {
-                update_hover(&state, &mut w, true);
-                // Returning true for Enter keeps Move events coming.
-                true
-            }
-            Event::Leave => {
-                update_hover(&state, &mut w, false);
-                true
-            }
-            _ => false,
-        });
+        widgets.list.clone().handle(move |_, event| list_event(&state, &mut w, event));
     }
 
     // Drag&drop onto the list and the path fields (`dnd`); refused while a
-    // batch runs (the list and the panel are fixed then). FLTK closes a
-    // window on Escape by default — only a real close request may end the app.
+    // batch runs (the list and the panel are fixed then).
     {
         let (state, mut w) = (state.clone(), widgets.clone());
         let mut targets = vec![(Target::List, widgets.list_box.as_base_widget())];
         targets.extend(widgets.steps.drop_targets());
-        dnd::install(win, targets, move |_| {
-            let st = state.borrow();
-            if st.batch.is_some() {
-                show_status(&st, &mut w, t!(StatusAddAfterBatch));
+        let accepts = {
+            let (state, mut w) = (state.clone(), w.clone());
+            move |_| {
+                let st = state.borrow();
+                if st.batch.is_some() {
+                    show_status(&st, &mut w, t!(StatusAddAfterBatch));
+                }
+                st.batch.is_none()
             }
-            st.batch.is_none()
-        });
-    }
-    {
-        let state = state.clone();
-        let mut w = widgets.clone();
-        dnd::on_drop(win, move |target, dropped| {
-            match dnd::fit(target, dropped, Path::is_dir) {
-                Err(why) => show_status(&state.borrow(), &mut w, qpdf_desk::text::get(why)),
-                Ok(paths) if paths.is_empty() => {}
-                Ok(paths) => match target {
-                    Target::List => begin_add(&state, &mut w, paths),
-                    Target::Attachments => attach(&state, &mut w, paths),
-                    Target::Overlay => set_overlay(&state, &mut w, paths[0].clone()),
-                    Target::OutputFolder => set_output_folder(&state, &mut w, &paths[0]),
-                },
-            }
+        };
+        dnd::install(win, targets, accepts, move |target, taken| match taken {
+            Err(why) => show_status(&state.borrow(), &mut w, &why),
+            Ok(paths) if paths.is_empty() => {}
+            Ok(paths) => match target {
+                Target::List => begin_add(&state, &mut w, paths),
+                Target::Attachments => attach(&state, &mut w, paths),
+                Target::Overlay => set_overlay(&state, &mut w, paths[0].clone()),
+                Target::OutputFolder => set_output_folder(&state, &mut w, &paths[0]),
+            },
         });
     }
     // FLTK closes a window on Escape: only the title bar's ✕ (or Alt+F4)
@@ -928,6 +908,8 @@ fn wire_callbacks(win: &mut Window, widgets: &Widgets, state: &SharedState) {
     let mut w = widgets.clone();
     win.set_callback(move |win| {
         if app::event() == Event::Close {
+            #[cfg(debug_assertions)]
+            lag::stop();
             win.hide();
         } else if app::event_key() == Key::Escape {
             let mut st = state.borrow_mut();
@@ -975,8 +957,9 @@ fn clear_list(state: &SharedState, widgets: &mut Widgets) {
     if let Some(prober) = &st.prober {
         prober.forget(&ids);
     }
-    st.hover = None;
-    rebuild_rows(&mut st, widgets);
+    (st.hover, st.focus, st.anchor) = (None, None, None);
+    widgets.list.select_all_rows(fltk::table::TableRowSelectFlag::Deselect);
+    fit_list(&mut st, widgets, 0);
     update_controls(&st, widgets);
     set_progress(&mut widgets.progress, None);
     show_status(&st, widgets, &idle_status(&st));
@@ -1015,24 +998,15 @@ fn start_batch(state: &SharedState, widgets: &mut Widgets) {
         let unprobed: Vec<u64> = units.iter().flatten().filter(|item| item.probe == Probe::Pending).map(|item| item.id).collect();
         prober.forget(&unprobed);
     }
-    let rows = 0..st.list.len();
-    run_batch(state, &mut st, widgets, Task::Process(Box::new(job)), units, rows);
+    run_batch(state, &mut st, widgets, Task::Process(Box::new(job)), units);
 }
 
 /// Start `task` on `units` as the running batch, refresh the window and
 /// start the progress timer — which runs only while the batch does.
-/// The batch's `rows` are repainted in the next turns. `false` without QPDF.
-fn run_batch(
-    state: &SharedState,
-    st: &mut std::cell::RefMut<State>,
-    widgets: &mut Widgets,
-    task: Task,
-    units: Vec<Unit>,
-    rows: impl IntoIterator<Item = usize>,
-) -> bool {
+/// `false` without QPDF.
+fn run_batch(state: &SharedState, st: &mut std::cell::RefMut<State>, widgets: &mut Widgets, task: Task, units: Vec<Unit>) -> bool {
     let Some(wiring) = st.wiring() else { return false };
-    st.stale.extend(rows);
-    app::awake();
+    widgets.list.redraw();
     let batch = Batch::start(wiring, task, units, st.threads);
     let rows = st.list.entries().iter().enumerate().map(|(index, entry)| (entry.id, index)).collect();
     // A long batch can run for hours; do not let the system idle-sleep through it.
@@ -1057,14 +1031,13 @@ fn start_check(state: &SharedState, widgets: &mut Widgets, every: bool) {
     if st.batch.is_some() {
         return;
     }
-    let rows: Vec<usize> = if every { (0..st.list.len()).collect() } else { selected_rows(&widgets.list, st.list.len()) };
+    let rows: Vec<usize> = if every { (0..st.list.len()).collect() } else { selected(&widgets.list, st.list.len()) };
     if rows.is_empty() {
         return show_status(&st, widgets, t!(StatusSelectToCheck));
     }
     // The password for encrypted inputs opens a file that asks for one.
     let units: Vec<Unit> = st.list.begin_check(&rows).into_iter().map(|entry| vec![BatchItem::from(entry)]).collect();
-    // Only the checked rows change: a check of one file repaints one row.
-    if !run_batch(state, &mut st, widgets, Task::Check(widgets.steps.password()), units, rows) {
+    if !run_batch(state, &mut st, widgets, Task::Check(widgets.steps.password()), units) {
         st.list.end_check();
     }
 }
@@ -1124,7 +1097,7 @@ fn tick_progress(state: &SharedState, widgets: &mut Widgets) -> bool {
             continue;
         }
         entry.status = Status::Working(percent);
-        repaint_row(&st, &mut widgets.list, index);
+        redraw_rows(&mut widgets.list, &[index]);
     }
     show_batch_state(&st, widgets, None);
     true
@@ -1134,9 +1107,11 @@ fn tick_progress(state: &SharedState, widgets: &mut Widgets) -> bool {
 fn pump_events(state: &SharedState, widgets: &mut Widgets) {
     let Ok(mut st) = state.try_borrow_mut() else { return };
     let events: Vec<Work> = st.rx.try_iter().collect();
-    if events.is_empty() && st.incoming.is_empty() && st.stale.is_empty() && st.shown >= st.list.len() {
+    if events.is_empty() && st.incoming.is_empty() {
         return;
     }
+    // The rows of the files the events changed.
+    let mut touched: Vec<usize> = Vec::new();
     let mut status: Option<String> = None;
     let mut batch_over: Option<bool> = None;
     let mut overlay_probed = false;
@@ -1156,9 +1131,7 @@ fn pump_events(state: &SharedState, widgets: &mut Widgets) {
                         widgets.win.set_label(&app_title(Some(missing_title(&missing))));
                         st.qpdf_problem = Some(missing_message(&missing));
                         // The empty list says it, where the eye goes first.
-                        if st.list.is_empty() {
-                            rebuild_rows(&mut st, widgets);
-                        }
+                        widgets.list.redraw();
                     }
                 }
                 // Replaces only "Looking for QPDF…" or reports a problem — a
@@ -1172,6 +1145,12 @@ fn pump_events(state: &SharedState, widgets: &mut Widgets) {
                 status = Some(t!(StatusAddingCancelled).into());
             }
             Work::Added(collected) => st.incoming.push_back(collected.into()),
+            // No answer: silence — the next start asks again.
+            Work::UpdateChecked(found) => {
+                if let Some(latest) = found {
+                    release_found(&mut st, widgets, latest);
+                }
+            }
             // Only for the file still chosen: an answer about one chosen before
             // may still arrive.
             Work::OverlayProbed { path, probe } => {
@@ -1180,17 +1159,17 @@ fn pump_events(state: &SharedState, widgets: &mut Widgets) {
                     overlay_probed = true;
                 }
             }
-            Work::Probed { id, probe } => st.touch(id, |entry| entry.probe = probe),
+            Work::Probed { id, probe } => touched.extend(st.touch(id, |entry| entry.probe = probe)),
             // A file waiting to be checked is in a Check, any other in the job.
-            Work::Started { id } => st.touch(id, |entry| {
+            Work::Started { id } => touched.extend(st.touch(id, |entry| {
                 if entry.check == Some(Check::Waiting) {
                     entry.check = Some(Check::Running);
                 } else {
                     entry.status = Status::Working(None);
                 }
-            }),
-            Work::Finished { id, produced } => st.touch(id, |entry| entry.status = Status::Finished(produced)),
-            Work::Checked { id, report } => st.touch(id, |entry| entry.check = Some(Check::Done(report))),
+            })),
+            Work::Finished { id, produced } => touched.extend(st.touch(id, |entry| entry.status = Status::Finished(produced))),
+            Work::Checked { id, report } => touched.extend(st.touch(id, |entry| entry.check = Some(Check::Done(report)))),
             Work::BatchDone { cancelled } => batch_over = Some(cancelled),
             Work::Inspected { request, result } => inspected(&mut st, request, result),
             Work::Extracted { request, extracted } => extracted_files(&mut st, request, extracted),
@@ -1199,9 +1178,13 @@ fn pump_events(state: &SharedState, widgets: &mut Widgets) {
 
     // An addition goes into the list a chunk per turn of the event loop;
     // the next turn comes at once.
-    if let Some(message) = st.take_incoming() {
+    if let Some((names, message)) = st.take_incoming() {
+        let names = st.cols.names.max(names);
+        fit_list(&mut st, widgets, names);
         status = message.or(status.take());
-        fit_rows(&mut st, widgets);
+        if !st.incoming.is_empty() {
+            app::awake();
+        }
     }
 
     if let Some(cancelled) = batch_over {
@@ -1209,8 +1192,9 @@ fn pump_events(state: &SharedState, widgets: &mut Widgets) {
         let checking = st.batch.take().is_some_and(|running| running.batch.is_check());
         // Files the cancel stopped before they started are back to idle, and
         // those the batch took from the probe, still unprobed, go back to it.
-        let ended: Vec<usize> = st.list.end_batch().into_iter().chain(st.list.end_check()).collect();
-        st.stale.extend(ended);
+        st.list.end_batch();
+        st.list.end_check();
+        widgets.list.redraw();
         let unprobed: Vec<(u64, PathBuf)> =
             st.list.entries().iter().filter(|e| e.probe == Probe::Pending).map(|e| (e.id, e.path.clone())).collect();
         if let Some(prober) = &st.prober {
@@ -1233,10 +1217,7 @@ fn pump_events(state: &SharedState, widgets: &mut Widgets) {
         show_batch_state(&st, widgets, None);
     }
 
-    // What is left waits for the next turn, which comes at once.
-    if paint_rows(&mut st, &mut widgets.list) || !st.incoming.is_empty() {
-        app::awake();
-    }
+    redraw_rows(&mut widgets.list, &touched);
     update_controls(&st, widgets);
     drop(st);
     // The overlay file's pages and password decide whether the job can run.
@@ -1263,24 +1244,33 @@ fn dev_autostart(state: &SharedState, widgets: &mut Widgets) {
         Some("start") => start_batch(state, widgets),
         Some("check") => start_check(state, widgets, true),
         Some("info" | "extract") => {
-            widgets.list.select(1);
+            select_only(&mut widgets.list, [0]);
             open_info(state, widgets);
         }
         Some("pages") => {
-            widgets.list.select(1);
+            select_only(&mut widgets.list, [0]);
             open_pages(state, widgets);
         }
         Some("command") => {
-            widgets.list.select(1);
+            select_only(&mut widgets.list, [0]);
             open_command(state, widgets);
         }
-        Some("about") => ABOUT_ASKED.store(true, Ordering::Relaxed),
+        Some("about" | "check-now") => ABOUT_ASKED.store(true, Ordering::Relaxed),
         Some("clear") => clear_list(state, widgets),
         // A second later, as a click would come: not in the turn that put up
         // the last rows (`QD_LAG` measures it alone).
         Some("sort") => {
             let (state, mut widgets) = (state.clone(), widgets.clone());
             app::add_timeout3(1.0, move |_| sort_list(&state, &mut widgets));
+        }
+        // Page after page to the end, as fast as the window draws them.
+        Some("scroll") => {
+            let mut list = widgets.list.clone();
+            app::add_timeout3(1.0, move |handle| {
+                if scroll_page(&mut list) {
+                    app::repeat_timeout3(0.01, handle);
+                }
+            });
         }
         _ => {}
     }
@@ -1420,7 +1410,7 @@ fn set_shown(widget: &mut impl WidgetExt, shown: bool) {
 /// where they ended up: a picked folder itself, or a picked file's folder.
 /// `None` when the dialog failed or was dismissed without a pick.
 fn pick_paths(state: &SharedState, mut chooser: NativeFileChooser, picks_folders: bool) -> Option<Vec<PathBuf>> {
-    let start = state.borrow().last_folder.clone();
+    let start = state.borrow().settings.last_folder.clone();
     if let Some(folder) = start {
         let _ = chooser.set_directory(&folder);
     }
@@ -1429,7 +1419,7 @@ fn pick_paths(state: &SharedState, mut chooser: NativeFileChooser, picks_folders
     let first = picked.first()?;
     let folder = if picks_folders { Some(first.as_path()) } else { first.parent() };
     if let Some(folder) = folder {
-        state.borrow_mut().last_folder = Some(folder.to_path_buf());
+        state.borrow_mut().settings.last_folder = Some(folder.to_path_buf());
     }
     Some(picked)
 }
@@ -1564,12 +1554,7 @@ mod win32 {
         pub rc_work: Rect,
         pub flags: u32,
     }
-    #[repr(C)]
-    #[derive(Default, Clone, Copy)]
-    pub struct Point {
-        pub x: i32,
-        pub y: i32,
-    }
+    pub use qpdf_desk::platform::Point;
 
     pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
     pub const SWP_NOSIZE: u32 = 0x0001;
@@ -2016,8 +2001,8 @@ mod tests {
         assert_eq!(added_message(&tally(3, 0, 0), 0), "Added 3 files");
         assert_eq!(added_message(&tally(1, 4, 0), 2), "Added 1 file · skipped 2 non-PDF · 4 duplicates ignored");
         assert_eq!(added_message(&tally(0, 0, 7), 0), "Added 0 files · 7 left out (limit 10000)");
-        let old = Qpdf { exe: PathBuf::from(r"C:\q\qpdf.exe"), version: qpdf_desk::core::qpdf::Version(11, 9, 1) };
-        assert_eq!(missing_message(&Missing::TooOld(old)), "QPDF 11.9.1 is too old — QpdfDesk needs 12.4.0 or newer");
+        let old = Qpdf { exe: PathBuf::from(r"C:\q\qpdf.exe"), version: Version(12, 4, 2) };
+        assert_eq!(missing_message(&Missing::TooOld(old)), "QPDF 12.4.2 is too old — QpdfDesk needs 12.4.3 or newer");
         assert!(missing_message(&Missing::NotFound).contains("READ_ME_FIRST.txt"));
     }
 
