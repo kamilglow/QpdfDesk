@@ -4,7 +4,7 @@
 
 A small Windows desktop app that lets you use [QPDF](https://qpdf.readthedocs.io/) without typing commands: **drop PDF files, tick the steps, press Start.** Merge, split, pick and rotate pages, protect or unprotect, optimize, repair, strip metadata, flatten forms, add or pull out attachments, lay one PDF over another — each result checked by QPDF before it is given its name, and the original never touched.
 
-![QpdfDesk after a batch of seven files: five optimized, one repaired with warnings, one waiting for its password](docs/screenshot.png)
+![QpdfDesk in the dark theme, as Windows had it, after a batch of seven files: five optimized, one repaired with warnings, one waiting for its password](docs/screenshot.png)
 
 ## Download
 

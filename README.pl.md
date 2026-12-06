@@ -4,7 +4,7 @@
 
 Mały program dla Windows, dzięki któremu z [QPDF](https://qpdf.readthedocs.io/) korzysta się bez wpisywania komend: **przeciągnij pliki PDF, zaznacz kroki, naciśnij Start.** Scalanie, dzielenie, wybór i obracanie stron, zabezpieczanie hasłem i jego zdejmowanie, optymalizacja, naprawa, usuwanie metadanych, spłaszczanie formularzy, dodawanie i wyciąganie załączników, nakładanie jednego PDF-a na drugi — każdy wynik sprawdzony przez QPDF, zanim dostanie swoją nazwę, a oryginał nigdy nie jest ruszany.
 
-![QpdfDesk po partii siedmiu plików: pięć zoptymalizowanych, jeden naprawiony z ostrzeżeniami, jeden czeka na hasło](docs/screenshot.png)
+![QpdfDesk w ciemnym motywie, zgodnie z Windows, po partii siedmiu plików: pięć zoptymalizowanych, jeden naprawiony z ostrzeżeniami, jeden czeka na hasło](docs/screenshot.png)
 
 ## Pobieranie
 
